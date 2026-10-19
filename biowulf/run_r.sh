@@ -58,14 +58,16 @@ export XDG_CACHE_HOME
 # Validate command-line arguments
 # ------------------------------------------------------------------------------
 
-if [[ $# -ne 1 ]]; then
+if [[ $# -lt 1 ]]; then
     echo "Usage:"
-    echo "  $0 path/to/script.R"
+    echo "  $0 path/to/script.R [arguments...]"
     echo "  $0 path/to/report.Rmd"
     exit 1
 fi
 
 TARGET="$1"
+shift
+SCRIPT_ARGS=("$@")
 
 if [[ ! -f "$TARGET" ]]; then
     echo "ERROR: File not found: $TARGET" >&2
@@ -198,6 +200,8 @@ echo
 # Run target
 # ------------------------------------------------------------------------------
 
+export MLIG_R_SCRIPT="$TARGET"
+
 case "$TARGET" in
 
     *.R)
@@ -206,7 +210,8 @@ case "$TARGET" in
         # --vanilla skips .Rprofile, so explicitly activate the project's
         # renv environment before sourcing the script.
         Rscript --vanilla -e \
-            "renv::load(project = '$PROJECT_ROOT'); source('$TARGET', chdir = FALSE)"
+                'renv::load(project = getwd()); source(Sys.getenv("MLIG_R_SCRIPT"), chdir = FALSE)' \
+	        "${SCRIPT_ARGS[@]}"
         ;;
 
     *.Rmd)

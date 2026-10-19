@@ -1,0 +1,181 @@
+---
+title: "06 — Add SAMap annotations to Seurat metadata"
+author: "Francisco Pereira Lobo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: hide
+params:
+  project_root: ".."
+  seurat_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_integrated_all_module_scores_subclustered.rds"
+  mapping_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/cross_spp_annotation/results/tables/Major_Cell_Type/mapping_scores.tsv"
+  output_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_integrated_all_module_scores_subclustered_samap_annotation.rds"
+  output_dir: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/tables/"
+  cluster_column: "sub.cluster.33.0.15.sub.cluster.15.0.1.sub.cluster.30.res.0.1"
+  query_prefix: "ml_"
+  reference_prefixes:
+    value:
+      sm: "sm_"  # Schmidtea mediterranea
+      sc: "sc_"  # Schistosoma mansoni
+  thresholds:
+    value: [0, 0.15, 0.2, 0.3]
+  metadata_prefix: "samap"
+  overwrite_existing_columns: false
+  dimplot_reduction: ""  # Empty: automatically prefer UMAP, then t-SNE, then PCA
+  dimplot_ncol: 2
+
+---
+
+## Purpose
+
+Add one cluster-level SAMap annotation column to a Seurat object for each reference species and score threshold. The input is **one tab-separated SAMap score matrix**, with query clusters in rows and reference cell types in columns. The highest-scoring reference label is assigned only when its score is **strictly greater** than the threshold. Missing matches become `NA`.
+
+The analysis logic is kept in `R/report_utils/samap_annotation_helpers.R`; this report handles configuration, execution, and presentation.
+
+## Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
+```
+
+```{r load-helpers}
+project_root <- normalizePath(params$project_root, mustWork = TRUE)
+helper_file <- file.path(project_root, "R", "report_utils", "samap_annotation_helpers.R")
+if (!file.exists(helper_file)) stop("Helper file not found: ", helper_file)
+
+# Use the project's existing loader if present; otherwise source the helper directly.
+bootstrap <- file.path(project_root, "R", "source_report_functions.R")
+if (file.exists(bootstrap)) {
+  source(bootstrap)
+  source_report_functions(
+    base_dir = project_root,
+    rel_dir = "R/report_utils",
+    files = "samap_annotation_helpers.R"
+  )
+} else {
+  source(helper_file)
+}
+```
+
+## Parameters and input validation
+
+```{r validate-inputs}
+stopifnot(requireNamespace("SeuratObject", quietly = TRUE))
+for (path in c(params$seurat_file, params$mapping_file)) {
+  if (!file.exists(path)) stop("Input file not found: ", path)
+}
+config <- samap_validate_config(
+  query_prefix = params$query_prefix,
+  reference_prefixes = params$reference_prefixes,
+  thresholds = params$thresholds,
+  metadata_prefix = params$metadata_prefix
+)
+cat("Reference prefixes:\n")
+print(config$refs)
+cat("Thresholds:", paste(config$thresholds, collapse = ", "), "\n")
+cat("Output columns:", paste(config$columns, collapse = ", "), "\n")
+```
+
+## Read inputs
+
+```{r read-inputs}
+seurat_obj <- readRDS(params$seurat_file)
+if (!inherits(seurat_obj, "Seurat")) stop("The input RDS does not contain a Seurat object")
+samap_scores <- samap_read_scores(params$mapping_file)
+cat("Seurat cells:", ncol(seurat_obj), "\n")
+cat("SAMap matrix:", nrow(samap_scores), "rows ×", ncol(samap_scores), "columns\n")
+```
+
+## Transfer SAMap annotations
+
+```{r annotate}
+result <- samap_annotate_seurat(
+  object = seurat_obj,
+  scores = samap_scores,
+  cluster_column = params$cluster_column,
+  query_prefix = params$query_prefix,
+  reference_prefixes = params$reference_prefixes,
+  thresholds = params$thresholds,
+  metadata_prefix = params$metadata_prefix,
+  overwrite = params$overwrite_existing_columns
+)
+print(result$coverage, row.names = FALSE)
+```
+
+## Inspect cluster assignments
+
+```{r assignment-preview}
+knitr::kable(utils::head(result$assignments, 30), digits = 3)
+```
+
+## SAMap annotations on dimensional reductions
+
+Plot every SAMap metadata column created by this run. Set `dimplot_reduction` in the YAML to an existing reduction name to override automatic selection (UMAP preferred).
+
+```{r samap-dimplots, fig.width=12, fig.height=6, warning=FALSE, results='asis'}
+stopifnot(requireNamespace("Seurat", quietly = TRUE))
+
+# Read the saved object to avoid depending on the helper's internal result structure.
+plot_obj <- readRDS(params$output_file)
+plot_columns <- result$metadata_columns
+missing_columns <- setdiff(plot_columns, colnames(plot_obj[[]]))
+if (length(missing_columns)) {
+  stop("SAMap metadata columns missing from saved object: ",
+       paste(missing_columns, collapse = ", "))
+}
+
+available_reductions <- SeuratObject::Reductions(plot_obj)
+requested_reduction <- params$dimplot_reduction
+if (nzchar(requested_reduction)) {
+  if (!requested_reduction %in% available_reductions) {
+    stop("Requested reduction not found: ", requested_reduction,
+         ". Available: ", paste(available_reductions, collapse = ", "))
+  }
+  plot_reduction <- requested_reduction
+} else {
+  preference <- c(
+    grep("umap", available_reductions, ignore.case = TRUE, value = TRUE),
+    grep("tsne", available_reductions, ignore.case = TRUE, value = TRUE),
+    grep("pca", available_reductions, ignore.case = TRUE, value = TRUE)
+  )
+  if (!length(preference)) {
+    stop("No UMAP, t-SNE, or PCA reduction found in the annotated Seurat object")
+  }
+  plot_reduction <- preference[[1]]
+}
+
+cat("Using reduction: ", plot_reduction, "\n\n", sep = "")
+for (column in plot_columns) {
+  cat("### ", column, "\n\n", sep = "")
+  p <- Seurat::DimPlot(
+    object = plot_obj,
+    reduction = plot_reduction,
+    group.by = column,
+    na.value = "grey85",
+    raster = ncol(plot_obj) > 50000
+  ) + 
+    ggplot2::ggtitle(column) +
+    ggplot2::coord_fixed(ratio = 1)
+  print(p)
+  cat("\n\n")
+}
+```
+
+## Save annotated object and QC tables
+
+```{r save-outputs}
+samap_save_outputs(result, params$output_file, params$output_dir)
+cat("Annotated Seurat object:", params$output_file, "\n")
+cat("QC tables:", params$output_dir, "\n")
+cat("Added metadata columns:", paste(result$metadata_columns, collapse = ", "), "\n")
+```
+
+## Session information
+
+```{r session-info}
+sessionInfo()
+```

@@ -11,9 +11,7 @@ output:
     code_folding: "hide"
     fig_caption: true
 params:
-  
   project_root: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas"  # Project path
-  
   sample_table: "../data/metadata/sample_metadata.tsv"   # Table with per-sample info
   sample_path_col: "SamplePath"             # Column with path to counts (CellBender h5 or CellRanger folder/h5)
   sample_id_col: "SampleID"                 # Column with sample IDs
@@ -28,6 +26,7 @@ params:
   mito_genes: ["Mlig999001.1", "Mlig999002.1", "Mlig999012.1", "Mlig999013.1", "Mlig999014.1", "Mlig999015.1", "Mlig999016.1", "Mlig999020.1", "Mlig999023.1", "Mlig999025.1", "Mlig999027.1", "Mlig999031.1", "Mlig999036.1"]                             # Optional explicit mito gene IDs (if non-empty, takes precedence)
   mito_colname: "percent.mito"               # Name of column to store mitochondrial percentage
   save_list: true                            # Save a list of all Seurat objects as a single RDS
+  use_cached_files: true  # Load existing objects; create missing ones
   seed: 42
 
 ---
@@ -133,130 +132,288 @@ head(sample_table)
 ## Processing samples
 
 ```{r create_seurat_objects, echo=TRUE}
-
 dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
 
-# Column names from params
 sample_id_col   <- params$sample_id_col
 sample_path_col <- params$sample_path_col
 metadata_cols   <- params$metadata_cols
 input_type_col  <- params$input_type_col
 
-# Basic sanity checks on column names
-if (is.null(sample_id_col) || !nzchar(sample_id_col)) {
-  stop("params$sample_id_col is empty or NULL. Please set it to the sample ID column name.")
-}
-if (is.null(sample_path_col) || !nzchar(sample_path_col)) {
-  stop("params$sample_path_col is empty or NULL. Please set it to the counts path column name.")
+# Validate sample table
+required_cols <- c(sample_id_col, sample_path_col)
+
+if (anyNA(required_cols) || any(!nzchar(required_cols))) {
+  stop("Sample ID and path column names must be specified.")
 }
 
-# Check that required columns exist in the sample table
-st_cols <- colnames(sample_table)
-cat("Columns in sample_table:\n")
-print(st_cols)
-
-if (!sample_id_col %in% st_cols) {
-  stop("sample_id_col '", sample_id_col, "' not found in sample_table columns.")
-}
-if (!sample_path_col %in% st_cols) {
-  stop("sample_path_col '", sample_path_col, "' not found in sample_table columns.")
+missing_cols <- setdiff(required_cols, colnames(sample_table))
+if (length(missing_cols) > 0) {
+  stop("Missing required columns: ", paste(missing_cols, collapse = ", "))
 }
 
-# Check metadata columns (optional)
-if (!is.null(metadata_cols) && length(metadata_cols) > 0) {
-  missing_meta <- setdiff(metadata_cols, st_cols)
-  if (length(missing_meta) > 0) {
-    warning("The following metadata columns are missing in sample_table and will be ignored: ",
-            paste(missing_meta, collapse = ", "))
-    metadata_cols <- intersect(metadata_cols, st_cols)
-  }
-} else {
+sample_ids <- as.character(sample_table[[sample_id_col]])
+
+if (anyNA(sample_ids) || any(!nzchar(sample_ids))) {
+  stop("Sample table contains missing or empty sample IDs.")
+}
+
+if (anyDuplicated(sample_ids)) {
+  stop("Duplicate sample IDs found in sample table.")
+}
+
+# Check metadata columns
+if (is.null(metadata_cols)) {
   metadata_cols <- character(0)
 }
 
+missing_meta <- setdiff(metadata_cols, colnames(sample_table))
+
+if (length(missing_meta) > 0) {
+  warning("Ignoring missing metadata columns: ",
+          paste(missing_meta, collapse = ", "))
+  metadata_cols <- intersect(metadata_cols, colnames(sample_table))
+}
+
+if (!is.null(input_type_col) && nzchar(input_type_col) &&
+    !input_type_col %in% colnames(sample_table)) {
+  stop("Input type column not found: ", input_type_col)
+}
+
+# Existing output files
+list_file <- file.path(
+  params$output_dir,
+  "seurat_objects_by_sample.rds"
+)
+
+reuse_saved <- isTRUE(params$use_cached_files)
+
 seurat_list <- list()
+loaded_samples <- character(0)
+created_samples <- character(0)
+loaded_complete_list <- FALSE
 
-for (i in seq_len(nrow(sample_table))) {
+# ---------------------------------------------------------
+# 1. Try loading the complete saved list
+# ---------------------------------------------------------
 
-  row_i <- sample_table[i, , drop = FALSE]
+if (reuse_saved && isTRUE(params$save_list) &&
+    file.exists(list_file)) {
 
-  # Extract sample ID and counts path
-  sample_id <- as.character(row_i[[sample_id_col]])
-  if (length(sample_id) != 1L || is.na(sample_id) || !nzchar(sample_id)) {
-    stop("Invalid sample_id in row ", i, ". Got: ", paste(sample_id, collapse = ", "))
+  cat("Found saved Seurat object list:", list_file, "\n")
+
+  saved_list <- readRDS(list_file)
+
+  valid_list <- is.list(saved_list) &&
+    !anyDuplicated(names(saved_list)) &&
+    all(sample_ids %in% names(saved_list)) &&
+    all(vapply(
+      saved_list[sample_ids],
+      function(x) inherits(x, "Seurat"),
+      logical(1)
+    ))
+
+  if (valid_list) {
+
+    seurat_list <- saved_list[sample_ids]
+    loaded_samples <- sample_ids
+    loaded_complete_list <- TRUE
+
+    cat("Loaded all", length(sample_ids),
+        "Seurat objects from saved list.\n")
+
+  } else {
+
+    cat("Saved list is incomplete or invalid.",
+        "Checking individual RDS files.\n")
   }
-
-  counts_path_raw <- as.character(row_i[[sample_path_col]])
-  if (length(counts_path_raw) != 1L || is.na(counts_path_raw) || !nzchar(counts_path_raw)) {
-    stop("Invalid sample path in row ", i, " for sample '", sample_id,
-         "'. Got: ", paste(counts_path_raw, collapse = ", "))
-  }
-
-  counts_full_path <- resolve_path(params$base_dir, counts_path_raw)
-
-  # Determine input type for this sample
-  input_type_i <- params$input_type
-  if (!is.null(input_type_col) && nzchar(input_type_col)) {
-    if (!input_type_col %in% st_cols) {
-      stop("input_type_col '", input_type_col, "' not found in sample_table columns.")
-    }
-    # If that cell is non-empty, override the global input_type
-    it_val <- as.character(row_i[[input_type_col]])
-    if (length(it_val) == 1L && nzchar(it_val)) {
-      input_type_i <- it_val
-    }
-  }
-
-  cat("\nProcessing sample:", sample_id, "\n")
-  cat("  Counts path:", counts_full_path, "\n")
-  cat("  Input type :", input_type_i, "\n")
-
-  # Load counts
-  counts_mat <- load_counts(counts_full_path, input_type_i)
-
-  # Create Seurat object
-  srt <- Seurat::CreateSeuratObject(
-    counts = counts_mat,
-    min.cells = params$min_cells,
-    min.features = params$min_features,
-    project = sample_id
-  )
-
-  # Add sample-level metadata
-  srt <- add_sample_metadata(
-    obj = srt,
-    metadata_row = row_i,
-    sample_id_col = sample_id_col,
-    metadata_cols = metadata_cols
-  )
-
-  # Compute mitochondrial percentage
-  srt <- compute_percent_mito(
-    obj = srt,
-    mito_genes = params$mito_genes,
-    mito_species = params$mito_species,
-    mito_colname = params$mito_colname
-  )
-
-  # Store in list
-  seurat_list[[sample_id]] <- srt
-
-  # Save individual Seurat object
-  out_file <- file.path(params$output_dir, paste0(sample_id, ".rds"))
-  saveRDS(object = srt, file = out_file)
-  cat("  Saved:", out_file, "\n")
-
-  # Basic summary
-  cat("  Dimensions (features x cells):\n")
-  print(dim(srt))
 }
 
-if (isTRUE(params$save_list)) {
-  list_file <- file.path(params$output_dir, "seurat_objects_by_sample.rds")
-  saveRDS(seurat_list, file = list_file)
-  cat("Saved list of Seurat objects to:", list_file, "\n")
+# ---------------------------------------------------------
+# 2. Load or create individual sample objects
+# ---------------------------------------------------------
+
+if (!loaded_complete_list) {
+
+  for (i in seq_len(nrow(sample_table))) {
+
+    row_i <- sample_table[i, , drop = FALSE]
+
+    sample_id <- sample_ids[i]
+
+    out_file <- file.path(
+      params$output_dir,
+      paste0(sample_id, ".rds")
+    )
+
+    cat("\nSample:", sample_id, "\n")
+
+    # Reuse existing object
+    if (reuse_saved && file.exists(out_file)) {
+
+      srt <- readRDS(out_file)
+
+      if (!inherits(srt, "Seurat")) {
+        stop("Saved file is not a Seurat object: ", out_file)
+      }
+
+      cat("  Loaded existing object:", out_file, "\n")
+
+      loaded_samples <- c(loaded_samples, sample_id)
+
+    } else {
+
+      # Resolve counts path
+      counts_path_raw <- as.character(
+        row_i[[sample_path_col]]
+      )
+
+      if (length(counts_path_raw) != 1L ||
+          is.na(counts_path_raw) ||
+          !nzchar(counts_path_raw)) {
+        stop("Invalid counts path for sample: ", sample_id)
+      }
+
+      counts_full_path <- resolve_path(
+        params$base_dir,
+        counts_path_raw
+      )
+
+      # Determine input type
+      input_type_i <- params$input_type
+
+      if (!is.null(input_type_col) && nzchar(input_type_col)) {
+
+        it_val <- as.character(
+          row_i[[input_type_col]]
+        )
+
+        if (length(it_val) == 1L &&
+            !is.na(it_val) && nzchar(it_val)) {
+          input_type_i <- it_val
+        }
+      }
+
+      cat("  Creating new Seurat object\n")
+      cat("  Counts path:", counts_full_path, "\n")
+      cat("  Input type:", input_type_i, "\n")
+
+      counts_mat <- load_counts(
+        counts_full_path,
+        input_type_i
+      )
+
+      srt <- Seurat::CreateSeuratObject(
+        counts = counts_mat,
+        min.cells = params$min_cells,
+        min.features = params$min_features,
+        project = sample_id
+      )
+
+      srt <- add_sample_metadata(
+        obj = srt,
+        metadata_row = row_i,
+        sample_id_col = sample_id_col,
+        metadata_cols = metadata_cols
+      )
+
+      srt <- compute_percent_mito(
+        obj = srt,
+        mito_genes = params$mito_genes,
+        mito_species = params$mito_species,
+        mito_colname = params$mito_colname
+      )
+
+      saveRDS(srt, file = out_file)
+
+      cat("  Saved:", out_file, "\n")
+
+      created_samples <- c(created_samples, sample_id)
+    }
+
+    seurat_list[[sample_id]] <- srt
+
+    cat("  Dimensions (features x cells):\n")
+    print(dim(srt))
+
+    rm(srt)
+  }
+
+  # Save updated complete list when requested
+  if (isTRUE(params$save_list)) {
+
+    if (!file.exists(list_file) ||
+        length(created_samples) > 0 ||
+        !reuse_saved) {
+
+      saveRDS(seurat_list, file = list_file)
+      cat("\nSaved complete object list:", list_file, "\n")
+    }
+  }
 }
 
+# ---------------------------------------------------------
+# 3. Processing summary
+# ---------------------------------------------------------
+
+cat("\nProcessing summary\n")
+cat("------------------\n")
+cat("Total samples:", length(sample_ids), "\n")
+cat("Loaded objects:", length(loaded_samples), "\n")
+cat("Created objects:", length(created_samples), "\n")
+cat("Objects available:", length(seurat_list), "\n")
+
+```
+
+## Sample summary
+
+```{r sample_summary, echo=TRUE}
+# Sample-level summary
+sample_summary <- do.call(
+  rbind,
+  lapply(names(seurat_list), function(sample_id) {
+
+    srt <- seurat_list[[sample_id]]
+
+    data.frame(
+      SampleID = sample_id,
+      Cells = ncol(srt),
+      Features = nrow(srt),
+      Median_nFeature_RNA = median(srt$nFeature_RNA),
+      Median_nCount_RNA = median(srt$nCount_RNA),
+      Median_percent_mito = if (
+        params$mito_colname %in% colnames(srt@meta.data)
+      ) {
+        median(
+          srt@meta.data[[params$mito_colname]],
+          na.rm = TRUE
+        )
+      } else {
+        NA_real_
+      },
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+knitr::kable(
+  sample_summary,
+  caption = "Summary of Seurat objects by sample",
+  digits = 2
+)
+```
+
+
+
+```{r plot_number_of_cells, echo=TRUE}
+barplot(
+  height = sample_summary$Cells,
+  names.arg = sample_summary$SampleID,
+  las = 2,
+  col = "steelblue",
+  border = NA,
+  ylab = "Number of cells",
+  main = "Cells retained per sample"
+)
 ```
 
 ## Session info

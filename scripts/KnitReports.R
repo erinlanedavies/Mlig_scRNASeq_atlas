@@ -6,25 +6,28 @@
 #renv::load(project = getwd())
 
 #rmarkdown::render(
-#  "00_CreateSeuratFromCounts.Rmd",
+#  "Rmarkdown/00_CreateSeuratFromCounts.Rmd",
 #  output_file = "00_CreateSeuratFromCounts.html",
-#  output_dir  = "../results/rmarkdown_reports"
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
-
-rmarkdown::render(
-  "Rmarkdown/00_2_CompareDASH_noDASH.Rmd",
-  output_file = "00_2_CompareDASH_noDASH.html",
-  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
-)
 
 #rm(list=ls())
 #gc()
 
 #rmarkdown::render(
-#  "01_ComputeQCMetrics.Rmd",
-#  output_file = "01_ComputeQCMetrics.html",
-#  output_dir  = "../results/rmarkdown_reports"
+#  "Rmarkdown/09_AddSAMapAnnotationMajorCellType.Rmd",
+#  output_file = "09_AddSAMapAnnotationMajorCellType.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
+
+#rm(list=ls())
+#gc()
+
+rmarkdown::render(
+  "Rmarkdown/01_ComputeQCMetrics.Rmd",
+  output_file = "01_ComputeQCMetrics.html",
+  output_dir  = "../results/rmarkdown_reports"
+)
 
 #rm(list=ls())
 #gc()
