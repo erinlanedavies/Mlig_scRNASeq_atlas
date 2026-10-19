@@ -23,10 +23,37 @@
 #rm(list=ls())
 #gc()
 
-rmarkdown::render(  
-  "Rmarkdown/02_FilterPlotQCData.Rmd",
-   output_file = "02_FilterPlotQCData.html",
-   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#rmarkdown::render(  
+#  "Rmarkdown/02_FilterPlotQCData.Rmd",
+#   output_file = "02_FilterPlotQCData.html",
+#   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rm(list=ls())
+#gc()
+
+#rmarkdown::render(
+#  "Rmarkdown/03_ComputeSCT.Rmd",
+#  output_file = "03_ComputeSCT.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rm(list=ls())
+#gc()
+
+#rmarkdown::render(
+#  "Rmarkdown/04_IntegrateSeuratObjects.Rmd",
+#   output_file = "04_IntegrateSeuratObjects.html",
+#   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rm(list=ls())
+#gc()
+
+rmarkdown::render(
+  "Rmarkdown/05_ComputeModuleScores.Rmd",
+  output_file = "05_ComputeModuleScores.html",
+  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 )
 
 #rm(list=ls())

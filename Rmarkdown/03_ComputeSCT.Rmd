@@ -19,6 +19,8 @@ params:
   # Output directory
   out_dir: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/"
 
+  use_cached_files: true
+  
   seed: 42
 ---
 
@@ -155,17 +157,74 @@ kable(sample_summary, caption = "Number of cells per sample in the input Seurat 
 ## Normalize and scale RNA assay
 
 ```{r normalize_scale_RNA_assay, echo=TRUE}
-scaled_rds_file <- file.path(params$out_dir, "srt_obj_scaled.rds")
 
-if (file.exists(scaled_rds_file)) {
-  srt_obj <- readRDS(file = scaled_rds_file)
-  cat("Reusing previously saved scaled object:\n")
+scaled_rds_file <- file.path(
+  params$out_dir,
+  "srt_obj_scaled.rds"
+)
+
+sct_list_file <- file.path(
+  params$out_dir,
+  "sct_list.rds"
+)
+
+merged_sct_file <- file.path(
+  params$out_dir,
+  "srt_obj_norm_scaled_RNA_plus_SCT.rds"
+)
+
+reuse_saved <- isTRUE(params$use_cached_files)
+
+# Check whether both final SCT outputs exist
+reuse_complete_sct <- reuse_saved &&
+  file.exists(sct_list_file) &&
+  file.exists(merged_sct_file)
+
+# Track whether the SCT list is already in memory
+sct_list_loaded <- FALSE
+
+if (reuse_complete_sct) {
+
+  cat("Both final SCT outputs exist.\n")
+  cat("Loading saved results; skipping normalization and scaling.\n")
+
+  sample_list <- readRDS(sct_list_file)
+  srt_obj <- readRDS(merged_sct_file)
+
+  if (!is.list(sample_list) ||
+      length(sample_list) == 0L ||
+      !all(vapply(sample_list, inherits, logical(1), "Seurat"))) {
+    stop("Invalid saved SCT list: ", sct_list_file)
+  }
+
+  if (!inherits(srt_obj, "Seurat")) {
+    stop("Invalid merged SCT object: ", merged_sct_file)
+  }
+
+  sct_list_loaded <- TRUE
+
+} else if (reuse_saved && file.exists(scaled_rds_file)) {
+
+  cat("Loading previously saved scaled RNA object:\n")
   cat(scaled_rds_file, "\n")
+
+  srt_obj <- readRDS(scaled_rds_file)
+
+  if (!inherits(srt_obj, "Seurat")) {
+    stop("Invalid scaled Seurat object: ", scaled_rds_file)
+  }
+
 } else {
+
+  cat("Normalizing and scaling RNA assay.\n")
+
   srt_obj <- input_srt
 
   # Join RNA layers if needed
-  srt_obj <- JoinLayers(srt_obj, assay = "RNA")
+  srt_obj <- JoinLayers(
+    srt_obj,
+    assay = "RNA"
+  )
 
   # Normalize RNA assay
   srt_obj <- NormalizeData(
@@ -184,30 +243,100 @@ if (file.exists(scaled_rds_file)) {
   )
 
   if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(srt_obj, file = scaled_rds_file)
+
+    saveRDS(
+      srt_obj,
+      file = scaled_rds_file
+    )
+
+    cat("Saved scaled RNA object:", scaled_rds_file, "\n")
   }
 }
+
 ```
 
 ### RNA assay summary after normalization and scaling
 
 ```{r normalized_summary, echo=TRUE}
-normalized_summary <- data.frame(
-  metric = c("n_features", "n_cells", "default_assay"),
-  value = c(
-    nrow(srt_obj),
-    ncol(srt_obj),
-    DefaultAssay(srt_obj)
+
+
+if (reuse_complete_sct) {
+
+  cat("RNA normalization and scaling skipped.\n")
+  cat("Final SCT objects were loaded from disk.\n")
+
+  normalized_summary <- data.frame(
+    metric = c(
+      "status",
+      "n_features",
+      "n_cells",
+      "assays"
+    ),
+    value = c(
+      "Reused final SCT outputs",
+      nrow(srt_obj),
+      ncol(srt_obj),
+      paste(Assays(srt_obj), collapse = ", ")
+    )
   )
+
+} else {
+
+  normalized_summary <- data.frame(
+    metric = c(
+      "status",
+      "n_features",
+      "n_cells",
+      "default_assay"
+    ),
+    value = c(
+      "Scaled RNA object available",
+      nrow(srt_obj),
+      ncol(srt_obj),
+      DefaultAssay(srt_obj)
+    )
+  )
+}
+
+kable(
+  normalized_summary,
+  caption = "RNA normalization and scaling status"
 )
 
-kable(normalized_summary, caption = "Summary of the Seurat object after RNA normalization and scaling")
 ```
 
 ## Compute SCT per sample
 
 ```{r split_object_summary, echo=TRUE}
-sample_list <- split_seurat(srt_obj, split_by = params$sample_id_col)
+
+if (sct_list_loaded) {
+
+  cat("Using previously loaded SCT sample list.\n")
+
+} else if (reuse_saved && file.exists(sct_list_file)) {
+
+  cat("Loading existing SCT sample list:\n")
+  cat(sct_list_file, "\n")
+
+  sample_list <- readRDS(sct_list_file)
+
+  if (!is.list(sample_list) ||
+      length(sample_list) == 0L ||
+      !all(vapply(sample_list, inherits, logical(1), "Seurat"))) {
+    stop("Invalid saved SCT list: ", sct_list_file)
+  }
+
+  sct_list_loaded <- TRUE
+
+} else {
+
+  cat("Splitting RNA object by sample.\n")
+
+  sample_list <- split_seurat(
+    srt_obj,
+    split_by = params$sample_id_col
+  )
+}
 
 split_summary <- data.frame(
   sample_id = names(sample_list),
@@ -217,45 +346,124 @@ split_summary <- data.frame(
 ) %>%
   arrange(desc(n_cells))
 
-kable(split_summary, caption = "Per-sample Seurat objects before SCTransform")
+kable(
+  split_summary,
+  caption = if (sct_list_loaded) {
+    "Per-sample Seurat objects (reused SCT list)"
+  } else {
+    "Per-sample Seurat objects before SCTransform"
+  }
+)
+
 ```
 
 ```{r compute_SCT, echo=TRUE}
-sct_list_file <- file.path(params$out_dir, "sct_list.rds")
-merged_sct_file <- file.path(params$out_dir, "srt_obj_norm_scaled_RNA_plus_SCT.rds")
 
-# Reuse SCT outputs if available
-if (file.exists(sct_list_file) && file.exists(merged_sct_file)) {
-  sample_list <- readRDS(sct_list_file)
-  srt_obj <- readRDS(merged_sct_file)
-  cat("Reusing previously saved SCT outputs:\n")
-  cat(sct_list_file, "\n")
-  cat(merged_sct_file, "\n")
+if (reuse_complete_sct) {
+
+  cat("Reusing complete SCT outputs.\n")
+  cat("Skipping SCTransform and merging.\n")
+  cat("No RDS files will be rewritten.\n")
+
 } else {
-  sample_list <- sct_transform_list(
-    obj_list = sample_list,
-    vst.flavor = "v2",
-    variable.features.n = 10000,
-    method = "glmGamPoi",
-    vars_to_regress = "percent.mito",
-    return_only_var_genes = FALSE,
-    verbose = TRUE
-  )
 
-  srt_obj <- merge(
-    x = sample_list[[1]],
-    y = sample_list[-1],
-    add.cell.ids = names(sample_list),
-    project = "SCTransform"
-  )
+  # -------------------------------------------------------
+  # 1. Compute SCT only when necessary
+  # -------------------------------------------------------
 
-  if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(sample_list, file = sct_list_file)
-    saveRDS(srt_obj, file = merged_sct_file)
+  if (sct_list_loaded) {
+
+    cat("SCT list already loaded. Skipping SCTransform.\n")
+
+  } else {
+
+    cat("Running SCTransform for each sample.\n")
+
+    sample_list <- sct_transform_list(
+      obj_list = sample_list,
+      vst.flavor = "v2",
+      variable.features.n = 10000,
+      method = "glmGamPoi",
+      vars_to_regress = "percent.mito",
+      return_only_var_genes = FALSE,
+      verbose = TRUE
+    )
+
+    if (isTRUE(params$save_intermediate_files)) {
+
+      saveRDS(
+        sample_list,
+        file = sct_list_file
+      )
+
+      cat("Saved SCT list:", sct_list_file, "\n")
+    }
+  }
+
+  # -------------------------------------------------------
+  # 2. Reuse existing merged SCT object when available
+  # -------------------------------------------------------
+
+  if (reuse_saved && file.exists(merged_sct_file)) {
+
+    cat("Loading existing merged SCT object:\n")
+    cat(merged_sct_file, "\n")
+
+    srt_obj <- readRDS(merged_sct_file)
+
+    if (!inherits(srt_obj, "Seurat")) {
+      stop("Invalid merged SCT object: ", merged_sct_file)
+    }
+
+    cat("Skipping merge.\n")
+
+  } else {
+
+    cat("Merging SCT-transformed Seurat objects.\n")
+
+    if (length(sample_list) == 0L) {
+      stop("Cannot merge an empty SCT list.")
+    }
+
+    if (length(sample_list) == 1L) {
+
+      srt_obj <- sample_list[[1]]
+
+      cat("Only one sample; using its SCT object.\n")
+
+    } else {
+
+      srt_obj <- merge(
+        x = sample_list[[1]],
+        y = sample_list[-1],
+        add.cell.ids = names(sample_list),
+        project = "SCTransform"
+      )
+    }
+
+    if (isTRUE(params$save_intermediate_files)) {
+
+      saveRDS(
+        srt_obj,
+        file = merged_sct_file
+      )
+
+      cat("Saved merged SCT object:", merged_sct_file, "\n")
+    }
   }
 }
 
+cat("\nSCT processing summary\n")
+cat("----------------------\n")
+cat("Samples:", length(sample_list), "\n")
+cat("Merged object dimensions:\n")
+print(dim(srt_obj))
+
+cat("\nAssays:\n")
+print(Assays(srt_obj))
+
 gc()
+
 ```
 
 ### SCT output summaries

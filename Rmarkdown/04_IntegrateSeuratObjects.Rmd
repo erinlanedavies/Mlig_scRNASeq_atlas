@@ -25,6 +25,8 @@ params:
   dims_use: 40
   clustering_resolutions: !r c(0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6, 2.8, 3)
   save_intermediate_files: TRUE
+  use_cached_files: TRUE  # Reuse existing integration checkpoints
+  overwrite_figures: FALSE   # Preserve existing PDF/PNG exports
   save_figures: TRUE
   figure_dpi: 600
   out_dir: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/"
@@ -122,8 +124,11 @@ save_publication_plot <- function(plot_obj,
                                   dpi = 600) {
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   
-  ggsave(
-    filename = file.path(out_dir, paste0(file_stub, ".pdf")),
+  pdf_file <- file.path(out_dir, paste0(file_stub, ".pdf"))
+  png_file <- file.path(out_dir, paste0(file_stub, ".png"))
+
+  if (!file.exists(pdf_file) || isTRUE(params$overwrite_figures)) ggsave(
+    filename = pdf_file,
     plot = plot_obj,
     width = width,
     height = height,
@@ -132,8 +137,8 @@ save_publication_plot <- function(plot_obj,
     bg = "white"
   )
   
-  ggsave(
-    filename = file.path(out_dir, paste0(file_stub, ".png")),
+  if (!file.exists(png_file) || isTRUE(params$overwrite_figures)) ggsave(
+    filename = png_file,
     plot = plot_obj,
     width = width,
     height = height,
@@ -180,7 +185,7 @@ make_named_sample_colors <- function(sample_key) {
 }
 
 make_named_stage_colors <- function(stage_key) {
-  setNames(stage_key$HexCode, stage_key$StageID)
+  setNames(stage_key$HexCode, stage_key$CleanStageID)
 }
 
 ```
@@ -347,165 +352,196 @@ Now we integrate each stage individually to evaluate how stage-specific replicat
 
 ```{r select_integration_features, echo=TRUE}
 features_file <- file.path(params$out_dir, "srt_list_integration_features.rds")
+stage_list_file <- file.path(params$out_dir, "srt_list_integrated.rds")
+out_file_name <- file.path(params$out_dir, "srt_integrated_all.rds")
 
-if (file.exists(features_file)) {
-  features <- readRDS(features_file)
-  cat("Reusing previously saved integration features:\n")
-  cat(features_file, "\n")
+reuse_saved <- isTRUE(params$use_cached_files)
+
+stage_names <- gsub("-", "_", params$stages)
+individual_stage_files <- file.path(
+  params$out_dir, paste0("srt_", stage_names, "_integrated.rds")
+)
+
+# Only stages actually represented in the input list require integration.
+represented_stages <- vapply(params$stages, function(stage_id) {
+  any(vapply(sample_list, function(obj) {
+    md <- obj@meta.data
+    params$stage_col %in% colnames(md) &&
+      any(as.character(md[[params$stage_col]]) == stage_id, na.rm = TRUE)
+  }, logical(1)))
+}, logical(1))
+
+required_stage_names <- stage_names[represented_stages]
+required_stage_files <- individual_stage_files[represented_stages]
+
+# Stage list takes precedence over individual stage files.
+reuse_stage_list <- reuse_saved && file.exists(stage_list_file)
+if (reuse_stage_list) {
+  stage_obj_list <- readRDS(stage_list_file)
+  if (!is.list(stage_obj_list) || !length(stage_obj_list) ||
+      !all(required_stage_names %in% names(stage_obj_list)) ||
+      !all(vapply(stage_obj_list, inherits, logical(1), "Seurat"))) {
+    stop("Saved stage integration list is incomplete or invalid: ", stage_list_file)
+  }
+  stage_obj_list <- stage_obj_list[required_stage_names]
+}
+
+reuse_atlas <- reuse_saved && file.exists(out_file_name)
+if (reuse_atlas) {
+  atlas_int <- readRDS(out_file_name)
+  if (!inherits(atlas_int, "Seurat")) {
+    stop("Saved integrated atlas is not a Seurat object: ", out_file_name)
+  }
+}
+
+stages_to_compute <- if (reuse_stage_list) {
+  character(0)
+} else if (reuse_saved) {
+  params$stages[represented_stages & !file.exists(individual_stage_files)]
 } else {
+  params$stages[represented_stages]
+}
+
+need_features <- length(stages_to_compute) > 0L || !reuse_atlas
+
+if (reuse_saved && file.exists(features_file)) {
+  features <- readRDS(features_file)
+  if (!is.character(features) || !length(features)) {
+    stop("Invalid integration features RDS: ", features_file)
+  }
+  cat("Loaded saved integration features: ", features_file, "\n", sep = "")
+} else if (need_features) {
   features <- SelectIntegrationFeatures(
     object.list = sample_list,
     nfeatures = params$nfeatures
   )
-  
   if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(features, file = features_file)
+    saveRDS(features, features_file)
   }
+} else {
+  features <- NULL
+  cat("No integration features needed for this report-only render.\n")
 }
 
-feature_summary <- data.frame(
-  metric = c("n_integration_features"),
-  value = c(length(features))
+kable(
+  data.frame(
+    metric = c("n_integration_features", "stage_integrations_to_compute", "reuse_final_atlas"),
+    value = c(if (is.null(features)) NA_integer_ else length(features),
+              length(stages_to_compute), reuse_atlas)
+  ),
+  caption = "Integration checkpoint status"
 )
-
-kable(feature_summary, caption = "Number of integration features selected across all samples")
 ```
 
 ```{r preprocess_for_integration, echo=TRUE}
-
-# get PCs for each object as described in https://satijalab.org/seurat/articles/integration_rpca.html
-
-sample_list <- lapply(
-  X = sample_list,
-  FUN = function(x) {
-    x <- RunPCA(x, verbose = FALSE, features = features)
-    return(x)
-  }
-)
-
+if (length(stages_to_compute) > 0L) {
+  cat("Computing PCA for missing stage integrations.\n")
+  sample_list_pca <- lapply(sample_list, function(x) {
+    RunPCA(x, verbose = FALSE, features = features)
+  })
+} else {
+  cat("Skipping stage-level PCA: saved stage integrations are available.\n")
+}
 gc()
 ```
 
 ```{r integrate_stages, echo=TRUE}
-stage_list_file <- file.path(params$out_dir, "srt_list_integrated.rds")
-
-if (file.exists(stage_list_file)) {
-  stage_obj_list <- readRDS(stage_list_file)
-  cat("Reusing previously saved stage-integrated object list:\n")
-  cat(stage_list_file, "\n")
+if (reuse_stage_list) {
+  cat("Loaded saved stage-integrated list: ", stage_list_file, "\n", sep = "")
 } else {
   stage_obj_list <- list()
-  
-  for (stage_id in params$stages) {
-    cat("Integrating stage:", stage_id, "\n")
-    
-    filtered_list <- Filter(
-      function(obj) {
-        md <- obj@meta.data
-        if (!params$stage_col %in% colnames(md)) return(FALSE)
-        as.character(md[[params$stage_col]][1]) == stage_id
-      },
-      sample_list
-    )
-    
-    if (length(filtered_list) == 0) {
-      warning("No samples found for stage: ", stage_id, ". Skipping.")
-      next
-    }
-    
-    stage_name <- str_replace(stage_id, pattern = "-", replacement = "_")
+
+  for (stage_id in params$stages[represented_stages]) {
+    stage_name <- gsub("-", "_", stage_id)
     stage_file <- file.path(params$out_dir, paste0("srt_", stage_name, "_integrated.rds"))
-    
-    if (file.exists(stage_file)) {
-      cat("Reusing previously saved integrated object for stage ", stage_id, ":\n", stage_file, "\n", sep = "")
+
+    if (reuse_saved && file.exists(stage_file)) {
       atlas_tmp <- readRDS(stage_file)
+      if (!inherits(atlas_tmp, "Seurat")) {
+        stop("Invalid saved stage object: ", stage_file)
+      }
       stage_obj_list[[stage_name]] <- atlas_tmp
+      cat("Loaded saved stage object: ", stage_file, "\n", sep = "")
       next
     }
-    
+
+    cat("Integrating stage: ", stage_id, "\n", sep = "")
+    filtered_list <- Filter(function(obj) {
+      md <- obj@meta.data
+      params$stage_col %in% colnames(md) &&
+        any(as.character(md[[params$stage_col]]) == stage_id, na.rm = TRUE)
+    }, sample_list_pca)
+
     options(future.globals.maxSize = 300 * 1024^3)
-    
     filtered_list <- PrepSCTIntegration(
       object.list = filtered_list,
       anchor.features = features,
       verbose = FALSE
     )
-    
     gc()
-    
+
     anchors <- FindIntegrationAnchors(
       object.list = filtered_list,
       normalization.method = "SCT",
       anchor.features = features,
       reduction = "rpca",
-      dims = 1:params$dims_use
+      dims = seq_len(params$dims_use)
     )
-    
     gc()
-    
+
     atlas_tmp <- IntegrateData(
       anchorset = anchors,
       normalization.method = "SCT",
-      dims = 1:params$dims_use
+      dims = seq_len(params$dims_use)
     )
-    
     gc()
-    
+
     DefaultAssay(atlas_tmp) <- "integrated"
     atlas_tmp <- RunPCA(atlas_tmp, npcs = params$dims_use, verbose = FALSE)
-    atlas_tmp <- RunUMAP(atlas_tmp, reduction = "pca", dims = 1:params$dims_use)
-    atlas_tmp <- FindNeighbors(atlas_tmp, reduction = "pca", dims = 1:params$dims_use)
+    atlas_tmp <- RunUMAP(atlas_tmp, reduction = "pca", dims = seq_len(params$dims_use))
+    atlas_tmp <- FindNeighbors(atlas_tmp, reduction = "pca", dims = seq_len(params$dims_use))
     atlas_tmp <- FindClusters(
       atlas_tmp,
       resolution = params$clustering_resolutions,
       algorithm = 4
     )
-    
-    atlas_tmp <- clean_sample_metadata(
-      obj = atlas_tmp,
-      sample_id_col = params$sample_id_col,
-      sample_key = sample_key
-    )
-    
-    atlas_tmp <- clean_stage_metadata(
-      obj = atlas_tmp,
-      stage_id_col = params$stage_col,
-      stage_key = stage_key
-    )
-    
+    atlas_tmp <- clean_sample_metadata(atlas_tmp, params$sample_id_col, sample_key)
+    atlas_tmp <- clean_stage_metadata(atlas_tmp, params$stage_col, stage_key)
     stage_obj_list[[stage_name]] <- atlas_tmp
-    
+
     if (isTRUE(params$save_intermediate_files)) {
-      saveRDS(atlas_tmp, file = stage_file)
+      saveRDS(atlas_tmp, stage_file)
+      cat("Saved newly computed stage object: ", stage_file, "\n", sep = "")
     }
-    
     gc()
   }
-  
-  if (length(stage_obj_list) == 0) {
-    stop("No stage-specific integrations were produced.")
-  }
-  
-  if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(stage_obj_list, file = stage_list_file)
+
+  if (!length(stage_obj_list)) stop("No stage-specific integrations available.")
+
+  # Do not overwrite a previously saved list during ordinary reuse.
+  if (isTRUE(params$save_intermediate_files) &&
+      (!file.exists(stage_list_file) || !reuse_saved)) {
+    saveRDS(stage_obj_list, stage_list_file)
   }
 }
 
-if (length(stage_obj_list) == 0) {
-  stop("No stage-specific integrations were produced.")
-}
+# Update display labels in memory only; saved RDS files remain untouched.
+stage_obj_list <- lapply(
+  stage_obj_list, clean_sample_metadata,
+  sample_id_col = params$sample_id_col,
+  sample_key = sample_key
+)
 
-stage_obj_list <- lapply(stage_obj_list, clean_sample_metadata,
-                         sample_id_col = params$sample_id_col,
-                         sample_key = sample_key)
-
-stage_summary_df <- bind_rows(lapply(names(stage_obj_list), function(stage_name) {
+stage_summary_df <- dplyr::bind_rows(lapply(names(stage_obj_list), function(stage_name) {
   obj <- stage_obj_list[[stage_name]]
   md <- obj@meta.data
-  stage_value <- if (params$stage_col %in% colnames(md)) as.character(md[[params$stage_col]][1]) else stage_name
+  stage_value <- if (params$stage_col %in% names(md)) {
+    as.character(md[[params$stage_col]][1])
+  } else stage_name
   data.frame(
     stage = stage_value,
-    n_samples = if (params$sample_id_col %in% colnames(md)) length(unique(md[[params$sample_id_col]])) else NA_integer_,
+    n_samples = if (params$sample_id_col %in% names(md))
+      length(unique(md[[params$sample_id_col]])) else NA_integer_,
     n_features = nrow(obj),
     n_cells = ncol(obj),
     stringsAsFactors = FALSE
@@ -624,32 +660,31 @@ if (length(adult_idx) == 0) {
 ```
 
 ```{r prep_all_samples_for_anchor_integration, echo=TRUE}
-sample_list_all <- lapply(
-  X = sample_list,
-  FUN = function(x) {
-    x <- RunPCA(x, verbose = FALSE, features = features)
-    return(x)
+if (reuse_atlas) {
+  cat("Skipping all-sample PCA and SCT integration preparation: atlas already saved.\n")
+} else {
+  sample_list_all <- if (exists("sample_list_pca", inherits = FALSE)) {
+    sample_list_pca
+  } else {
+    lapply(sample_list, function(x) {
+      RunPCA(x, verbose = FALSE, features = features)
+    })
   }
-)
 
-options(future.globals.maxSize = 300 * 1024^3)
-
-sample_list_all <- PrepSCTIntegration(
-  object.list = sample_list_all,
-  anchor.features = features,
-  verbose = FALSE
-)
-
-gc()
+  options(future.globals.maxSize = 300 * 1024^3)
+  sample_list_all <- PrepSCTIntegration(
+    object.list = sample_list_all,
+    anchor.features = features,
+    verbose = FALSE
+  )
+  gc()
+}
 ```
 
 ```{r anchor_integration, echo=TRUE}
-out_file_name <- file.path(params$out_dir, "srt_integrated_all.rds")
-
-if (file.exists(out_file_name)) {
-  atlas_int <- readRDS(out_file_name)
-  cat("Reusing previously saved adult-anchored integrated atlas:\n")
-  cat(out_file_name, "\n")
+if (reuse_atlas) {
+  cat("Reusing previously saved adult-anchored atlas: ", out_file_name, "\n", sep = "")
+  cat("Skipping anchors, integration, PCA, UMAP, neighbors, and clustering.\n")
 } else {
   anchors <- FindIntegrationAnchors(
     object.list = sample_list_all,
@@ -657,49 +692,40 @@ if (file.exists(out_file_name)) {
     anchor.features = features,
     reference = adult_idx,
     reduction = "rpca",
-    dims = 1:params$dims_use
+    dims = seq_len(params$dims_use)
   )
-  
   gc()
-  
+
   atlas_int <- IntegrateData(
     anchorset = anchors,
     normalization.method = "SCT",
-    dims = 1:params$dims_use
+    dims = seq_len(params$dims_use)
   )
-  
   gc()
-  
+
   DefaultAssay(atlas_int) <- "integrated"
   atlas_int <- RunPCA(atlas_int, npcs = params$dims_use, verbose = FALSE)
-  atlas_int <- RunUMAP(atlas_int, reduction = "pca", dims = 1:params$dims_use)
-  atlas_int <- FindNeighbors(atlas_int, reduction = "pca", dims = 1:params$dims_use)
+  atlas_int <- RunUMAP(atlas_int, reduction = "pca", dims = seq_len(params$dims_use))
+  atlas_int <- FindNeighbors(atlas_int, reduction = "pca", dims = seq_len(params$dims_use))
   atlas_int <- FindClusters(
     atlas_int,
     resolution = params$clustering_resolutions,
     algorithm = 4
   )
-  
-  atlas_int <- clean_sample_metadata(
-    obj = atlas_int,
-    sample_id_col = params$sample_id_col,
-    sample_key = sample_key
-  )
-  
-  atlas_int <- clean_stage_metadata(
-    obj = atlas_int,
-    stage_id_col = params$stage_col,
-    stage_key = stage_key
-  )
-  
+  atlas_int <- clean_sample_metadata(atlas_int, params$sample_id_col, sample_key)
+  atlas_int <- clean_stage_metadata(atlas_int, params$stage_col, stage_key)
+
   if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(atlas_int, file = out_file_name)
+    saveRDS(atlas_int, out_file_name)
+    cat("Saved integrated atlas: ", out_file_name, "\n", sep = "")
   }
-  
   gc()
 }
 
-
+# Ensure display columns exist for plots even for previously saved objects.
+# These modifications happen in memory only when an object is reused.
+atlas_int <- clean_sample_metadata(atlas_int, params$sample_id_col, sample_key)
+atlas_int <- clean_stage_metadata(atlas_int, params$stage_col, stage_key)
 ```
 
 ### Integrated atlas summary

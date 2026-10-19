@@ -17,6 +17,7 @@ params:
   marker_gene_table: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas/data/metadata/curated_marker_genes.tsv"
   sample_id_col: "sample_id"
   stage_col: "Stage"
+  use_cached_files: TRUE             # Reuse previously saved module-score RDS files
   save_intermediate_files: TRUE
   save_figures: TRUE
   figure_dpi: 600
@@ -39,7 +40,7 @@ This report also generates summary tables and publication-ready figures, includi
 - feature plots for module scores
 - dot plots for module scores
 
-If cached objects with module scores already exist, they are loaded instead of recomputing them from scratch.
+Saved stage-list and atlas module-score outputs are checked independently. Existing objects are loaded without rewriting their RDS files; missing outputs are computed. HTML tables and figures are regenerated on each render.
 
 ## RMarkdown Setup
 
@@ -128,28 +129,43 @@ cat(normalizePath(figure_dir, mustWork = TRUE), "\n")
 ## Load integrated objects
 
 ```{r load_objects, echo=TRUE}
-if (!file.exists(params$stage_integrated_list_file)) {
-  stop("stage_integrated_list_file not found: ", params$stage_integrated_list_file)
+stage_scores_file <- file.path(params$out_dir, "srt_list_integrated_module_scores.rds")
+atlas_scores_file <- file.path(params$out_dir, "srt_integrated_all_module_scores.rds")
+
+reuse_saved <- isTRUE(params$use_cached_files)
+reuse_stage_scores <- reuse_saved && file.exists(stage_scores_file)
+reuse_atlas_scores <- reuse_saved && file.exists(atlas_scores_file)
+
+# Load each completed output independently. Otherwise load its upstream input.
+stage_source <- if (reuse_stage_scores) stage_scores_file else params$stage_integrated_list_file
+atlas_source <- if (reuse_atlas_scores) atlas_scores_file else params$integrated_atlas_file
+
+if (!file.exists(stage_source)) stop("Stage Seurat list not found: ", stage_source)
+if (!file.exists(atlas_source)) stop("Integrated atlas not found: ", atlas_source)
+
+stage_obj_list <- readRDS(stage_source)
+atlas_int <- readRDS(atlas_source)
+
+if (!is.list(stage_obj_list) || length(stage_obj_list) == 0L ||
+    is.null(names(stage_obj_list)) || anyNA(names(stage_obj_list)) ||
+    any(!nzchar(names(stage_obj_list))) || anyDuplicated(names(stage_obj_list)) ||
+    !all(vapply(stage_obj_list, inherits, logical(1), "Seurat"))) {
+  stop("Stage input must be a nonempty named list of Seurat objects: ", stage_source)
 }
-if (!file.exists(params$integrated_atlas_file)) {
-  stop("integrated_atlas_file not found: ", params$integrated_atlas_file)
+if (!inherits(atlas_int, "Seurat")) {
+  stop("Atlas input is not a Seurat object: ", atlas_source)
 }
 
-stage_obj_list <- readRDS(params$stage_integrated_list_file)
-atlas_int <- readRDS(params$integrated_atlas_file)
-
-# Changing default assays to RNA
-
-## integrated atlas 
+# Change default assays in memory only. This does not rewrite the RDS files.
 DefaultAssay(atlas_int) <- "RNA"
-
-## stage-specific
 for (name in names(stage_obj_list)) {
   DefaultAssay(stage_obj_list[[name]]) <- "RNA"
 }
 
-cat("Loaded", length(stage_obj_list), "stage-specific integrated objects.\n")
-cat("Integrated atlas dimensions (features x cells):\n")
+cat("Stage list loaded from: ", stage_source, "\n", sep = "")
+cat("Atlas loaded from: ", atlas_source, "\n", sep = "")
+cat("Loaded ", length(stage_obj_list), " stage-specific objects.\n", sep = "")
+cat("Atlas dimensions (features x cells):\n")
 print(dim(atlas_int))
 ```
 
@@ -221,16 +237,13 @@ kable(stage_overlap, caption = "Marker overlap between literature gene lists and
 ## Add module scores
 
 ```{r add_module_scores, echo=TRUE}
-stage_scores_file <- file.path(params$out_dir, "srt_list_integrated_module_scores.rds")
-atlas_scores_file <- file.path(params$out_dir, "srt_integrated_all_module_scores.rds")
+module_score_cols <- names(marker_genes_list)
 
-if (file.exists(stage_scores_file) && file.exists(atlas_scores_file)) {
-  stage_obj_list <- readRDS(stage_scores_file)
-  atlas_int <- readRDS(atlas_scores_file)
-  cat("Reusing cached module score objects:\n")
-  cat("  ", stage_scores_file, "\n")
-  cat("  ", atlas_scores_file, "\n")
+# Compute only whichever output is missing (or when reuse is disabled).
+if (reuse_atlas_scores) {
+  cat("Reusing saved atlas module scores: ", atlas_scores_file, "\n", sep = "")
 } else {
+  cat("Computing module scores for the integrated atlas.\n")
   atlas_int <- add_module_scores_named(
     obj = atlas_int,
     gene_lists = marker_genes_list,
@@ -238,26 +251,49 @@ if (file.exists(stage_scores_file) && file.exists(atlas_scores_file)) {
     prefix = "",
     seed = params$seed
   )
-  
-  # add module scores computed for the whole object to the list of stage-specific objects
-  stage_obj_list <- lapply(stage_obj_list, function(obj) {
-    cells <- Cells(obj)
-    cells <- intersect(cells, Cells(atlas_int))
-    cols <- names(marker_genes_list)
-    
-    meta_sub <- atlas_int@meta.data[cells, cols]
-    
-    obj <- AddMetaData(obj,
-                       meta_sub
-                       )
-    }
-  )
-  
   if (isTRUE(params$save_intermediate_files)) {
-    saveRDS(stage_obj_list, file = stage_scores_file)
     saveRDS(atlas_int, file = atlas_scores_file)
+    cat("Saved atlas module scores: ", atlas_scores_file, "\n", sep = "")
   }
 }
+
+# The original method transfers atlas-wide scores to stage objects.
+if (reuse_stage_scores) {
+  cat("Reusing saved stage module scores: ", stage_scores_file, "\n", sep = "")
+} else {
+  cat("Transferring atlas-wide module scores to stage objects.\n")
+  missing_atlas_cols <- setdiff(module_score_cols, colnames(atlas_int@meta.data))
+  if (length(missing_atlas_cols) > 0L) {
+    stop("Atlas missing expected module-score columns: ",
+         paste(missing_atlas_cols, collapse = ", "))
+  }
+  stage_obj_list <- lapply(stage_obj_list, function(obj) {
+    cells <- intersect(Cells(obj), Cells(atlas_int))
+    meta_sub <- atlas_int@meta.data[cells, module_score_cols, drop = FALSE]
+    Seurat::AddMetaData(obj, metadata = meta_sub)
+  })
+  if (isTRUE(params$save_intermediate_files)) {
+    saveRDS(stage_obj_list, file = stage_scores_file)
+    cat("Saved stage module scores: ", stage_scores_file, "\n", sep = "")
+  }
+}
+
+# Verify reused outputs contain the requested score columns.
+missing_atlas <- setdiff(module_score_cols, colnames(atlas_int@meta.data))
+if (length(missing_atlas)) {
+  stop("Atlas missing module-score columns: ", paste(missing_atlas, collapse = ", "),
+       ". Set use_cached_files: FALSE to recompute.")
+}
+for (nm in names(stage_obj_list)) {
+  missing_stage <- setdiff(module_score_cols, colnames(stage_obj_list[[nm]]@meta.data))
+  if (length(missing_stage)) {
+    stop("Stage object '", nm, "' missing module-score columns: ",
+         paste(missing_stage, collapse = ", "),
+         ". Set use_cached_files: FALSE to recompute.")
+  }
+}
+
+cat("Module-score computation complete. Existing reusable RDS files were not rewritten.\n")
 ```
 
 ```{r module_score_columns, echo=TRUE}
