@@ -26,7 +26,7 @@
 rmarkdown::render(
   "Rmarkdown/01_ComputeQCMetrics.Rmd",
   output_file = "01_ComputeQCMetrics.html",
-  output_dir  = "../results/rmarkdown_reports"
+  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 )
 
 #rm(list=ls())
