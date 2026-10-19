@@ -16,6 +16,8 @@ params:
   sample_id_col: "sample_id"
   save_filtered_object: TRUE
   save_qc_figures: TRUE
+  use_cached_files: true   # Reuse existing filtered Seurat object
+  overwrite_qc_figures: false # Regenerate existing PDF figures when TRUE
   out_dir: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/"
   seed: 42
 ---
@@ -154,11 +156,65 @@ scatter2
 # Apply filtering
 
 ```{r filtering, echo=TRUE}
+
+# Path to the filtered Seurat object
+filtered_rds <- file.path(obj_dir, "srt_obj_filtered.rds")
+
 cells_before <- ncol(srt)
 
-srt_filtered <- subset(srt, subset = isOutlier == FALSE)
+# Check whether an existing object can be reused
+reuse_filtered <- isTRUE(params$use_cached_files) &&
+  file.exists(filtered_rds)
+
+if (reuse_filtered) {
+
+  cat("Loading existing filtered Seurat object:\n")
+  cat(filtered_rds, "\n")
+
+  srt_filtered <- readRDS(filtered_rds)
+
+  if (!inherits(srt_filtered, "Seurat")) {
+    stop("Saved filtered RDS is not a Seurat object: ", filtered_rds)
+  }
+
+  cat("Filtering skipped. Existing object loaded.\n")
+
+} else {
+
+  cat("Applying QC filtering (isOutlier == FALSE).\n")
+
+  if (!"isOutlier" %in% colnames(srt@meta.data)) {
+    stop("Column 'isOutlier' is missing from Seurat metadata.")
+  }
+
+  srt_filtered <- subset(
+    srt,
+    subset = isOutlier == FALSE
+  )
+
+  cat("Filtering completed.\n")
+
+  if (isTRUE(params$save_filtered_object)) {
+
+    saveRDS(
+      srt_filtered,
+      file = filtered_rds
+    )
+
+    cat("Saved filtered object to:", filtered_rds, "\n")
+  }
+}
 
 cells_after <- ncol(srt_filtered)
+
+cat("\nQC filtering summary\n")
+cat("--------------------\n")
+cat("Cells before filtering:", cells_before, "\n")
+cat("Cells after filtering :", cells_after, "\n")
+cat("Cells removed         :", cells_before - cells_after, "\n")
+cat("Percentage retained   :",
+    round(100 * cells_after / cells_before, 2), "%\n")
+
 ```
 
 ---
@@ -198,11 +254,15 @@ sample_filter_df <- left_join(
   by = params$sample_id_col
 )
 
+sample_filter_df$cells_after[
+  is.na(sample_filter_df$cells_after)
+] <- 0
+
 sample_filter_df$percent_retained <- round(
-  100 * sample_filter_df$cells_after / sample_filter_df$cells_before,
+  100 * sample_filter_df$cells_after /
+    sample_filter_df$cells_before,
   2
 )
-
 kable(sample_filter_df, caption = "Per-sample cell retention after QC filtering")
 ```
 
@@ -260,23 +320,85 @@ scatter_after2
 # Save outputs
 
 ```{r save_outputs, echo=TRUE}
-if (params$save_filtered_object) {
-  saveRDS(
-    srt_filtered,
-    file.path(obj_dir, "srt_obj_filtered.rds")
+
+if (isTRUE(params$save_qc_figures)) {
+
+  # Save a figure if missing, or overwrite when requested
+  save_plot_if_needed <- function(plot, filename, output_dir) {
+
+    output_file <- file.path(output_dir, filename)
+
+    if (file.exists(output_file) &&
+        !isTRUE(params$overwrite_qc_figures)) {
+
+      cat("Figure already exists; skipping:", output_file, "\n")
+
+      return(invisible(output_file))
+    }
+
+    save_qc_plot(
+      plot,
+      filename,
+      output_dir
+    )
+
+    cat("Saved figure:", output_file, "\n")
+
+    invisible(output_file)
+  }
+
+  # Before filtering: violin plots
+  save_plot_if_needed(
+    qc_violin_before_nCount_RNA,
+    "qc_violin_before_nCount_RNA.pdf",
+    qc_fig_dir
+  )
+
+  save_plot_if_needed(
+    qc_violin_before_nFeature_RNA,
+    "qc_violin_before_nFeature_RNA.pdf",
+    qc_fig_dir
+  )
+
+  save_plot_if_needed(
+    qc_violin_before_percent_mito,
+    "qc_violin_before_percent_mito.pdf",
+    qc_fig_dir
+  )
+
+  # After filtering: violin plots
+  save_plot_if_needed(
+    qc_violin_after_nCount_RNA,
+    "qc_violin_after_nCount_RNA.pdf",
+    qc_fig_dir
+  )
+
+  save_plot_if_needed(
+    qc_violin_after_nFeature_RNA,
+    "qc_violin_after_nFeature_RNA.pdf",
+    qc_fig_dir
+  )
+
+  save_plot_if_needed(
+    qc_violin_after_percent_mito,
+    "qc_violin_after_percent_mito.pdf",
+    qc_fig_dir
+  )
+
+  # Scatter plots
+  save_plot_if_needed(
+    scatter1 + scatter2,
+    "qc_scatter_before.pdf",
+    qc_fig_dir
+  )
+
+  save_plot_if_needed(
+    scatter_after1 + scatter_after2,
+    "qc_scatter_after.pdf",
+    qc_fig_dir
   )
 }
 
-if (params$save_qc_figures) {
-  save_qc_plot(qc_violin_before_nCount_RNA, "qc_violin_before_nCount_RNA.pdf", qc_fig_dir)
-  save_qc_plot(qc_violin_before_nFeature_RNA, "qc_violin_before_nFeature_RNA.pdf", qc_fig_dir)
-  save_qc_plot(qc_violin_before_percent_mito, "qc_violin_before_percent_mito.pdf", qc_fig_dir)
-  save_qc_plot(qc_violin_after_nCount_RNA, "qc_violin_after_nCount_RNA.pdf", qc_fig_dir)
-  save_qc_plot(qc_violin_after_nFeature_RNA, "qc_violin_after_nFeature_RNA.pdf", qc_fig_dir)
-  save_qc_plot(qc_violin_after_percent_mito, "qc_violin_after_percent_mito.pdf", qc_fig_dir)
-  save_qc_plot(scatter1 + scatter2, "qc_scatter_before.pdf", qc_fig_dir)
-  save_qc_plot(scatter_after1 + scatter_after2, "qc_scatter_after.pdf", qc_fig_dir)
-}
 ```
 
 ---

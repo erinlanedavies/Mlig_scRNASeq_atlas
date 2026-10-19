@@ -15,6 +15,24 @@
 #gc()
 
 #rmarkdown::render(
+#  "Rmarkdown/01_ComputeQCMetrics.Rmd",
+#   output_file = "01_ComputeQCMetrics.html",
+#   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rm(list=ls())
+#gc()
+
+rmarkdown::render(  
+  "Rmarkdown/02_FilterPlotQCData.Rmd",
+   output_file = "02_FilterPlotQCData.html",
+   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+)
+
+#rm(list=ls())
+#gc()
+
+#rmarkdown::render(
 #  "Rmarkdown/09_AddSAMapAnnotationMajorCellType.Rmd",
 #  output_file = "09_AddSAMapAnnotationMajorCellType.html",
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
@@ -23,11 +41,11 @@
 #rm(list=ls())
 #gc()
 
-rmarkdown::render(
-  "Rmarkdown/01_ComputeQCMetrics.Rmd",
-  output_file = "01_ComputeQCMetrics.html",
-  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
-)
+#rmarkdown::render(
+#  "Rmarkdown/01_ComputeQCMetrics.Rmd",
+#  output_file = "01_ComputeQCMetrics.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
 
 #rm(list=ls())
 #gc()
