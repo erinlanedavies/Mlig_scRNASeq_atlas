@@ -12,12 +12,15 @@ output:
     fig_caption: true
 params:
   project_root: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas"
-  stage_integrated_list_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_list_integrated.rds"
-  integrated_atlas_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_integrated_all.rds"
+  stage_integrated_list_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_list_module_scores_downsampled.rds"
+  integrated_atlas_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/srt_module_scores_downsampled.rds"
   marker_gene_table: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas/data/metadata/curated_marker_genes.tsv"
   sample_id_col: "sample_id"
   stage_col: "Stage"
-  use_cached_files: TRUE             # Reuse previously saved module-score RDS files
+  reuse_saved_objects: TRUE             # Reuse previously saved module-score RDS files
+  save_merged_stage_rna: TRUE          # Save merged RNA object with freshly computed module scores
+  overwrite_comparison_pdfs: TRUE    # Regenerate existing comparison PDFs when TRUE
+  comparison_pt_size: 0.05
   save_intermediate_files: TRUE
   save_figures: TRUE
   figure_dpi: 600
@@ -63,7 +66,6 @@ set.seed(params$seed)
 ### Loading libraries
 
 ```{r load_libraries, echo=TRUE}
-
 library(Seurat)
 library(sctransform)
 library(scCustomize)
@@ -129,10 +131,12 @@ cat(normalizePath(figure_dir, mustWork = TRUE), "\n")
 ## Load integrated objects
 
 ```{r load_objects, echo=TRUE}
-stage_scores_file <- file.path(params$out_dir, "srt_list_integrated_module_scores.rds")
-atlas_scores_file <- file.path(params$out_dir, "srt_integrated_all_module_scores.rds")
+#stage_scores_file <- file.path(params$out_dir, "srt_list_integrated_module_scores.rds")
+#atlas_scores_file <- file.path(params$out_dir, "srt_integrated_all_module_scores.rds")
+stage_scores_file <- file.path(params$out_dir, "srt_list_module_scores_downsampled.rds")
+atlas_scores_file <- file.path(params$out_dir, "srt_module_scores_downsampled.rds")
 
-reuse_saved <- isTRUE(params$use_cached_files)
+reuse_saved <- isTRUE(params$reuse_saved_objects)
 reuse_stage_scores <- reuse_saved && file.exists(stage_scores_file)
 reuse_atlas_scores <- reuse_saved && file.exists(atlas_scores_file)
 
@@ -282,14 +286,14 @@ if (reuse_stage_scores) {
 missing_atlas <- setdiff(module_score_cols, colnames(atlas_int@meta.data))
 if (length(missing_atlas)) {
   stop("Atlas missing module-score columns: ", paste(missing_atlas, collapse = ", "),
-       ". Set use_cached_files: FALSE to recompute.")
+       ". Set reuse_saved_objects: FALSE to recompute.")
 }
 for (nm in names(stage_obj_list)) {
   missing_stage <- setdiff(module_score_cols, colnames(stage_obj_list[[nm]]@meta.data))
   if (length(missing_stage)) {
     stop("Stage object '", nm, "' missing module-score columns: ",
          paste(missing_stage, collapse = ", "),
-         ". Set use_cached_files: FALSE to recompute.")
+         ". Set reuse_saved_objects: FALSE to recompute.")
   }
 }
 
@@ -375,6 +379,236 @@ stage_feature_plots <- lapply(names(stage_obj_list), function(nm) {
 })
 
 for (p in stage_feature_plots) print(p)
+```
+
+## Cross-stage module scores computed on the merged RNA object
+
+Stage-specific objects are merged **before computing the comparison module scores**.
+The RNA assay provides a common background for control-gene selection; the
+existing stage-specific UMAP embeddings are retained via `merge.dr = TRUE`.
+Those UMAP coordinate systems were estimated independently and must not be
+interpreted as an aligned embedding.
+
+These comparison scores are independent of the earlier scores transferred from
+`atlas_int` to `stage_obj_list`. They are stored in a separate checkpoint so an
+older merged file cannot accidentally be reused. The original outputs remain
+unchanged.
+
+```{r merge_stage_rna_for_comparison, echo=TRUE}
+merged_stage_scores_file <- file.path(
+  params$out_dir,
+  "srt_stage_merged_recomputed_module_scores_downsampled.rds"
+)
+
+comparison_modules <- names(marker_genes_list)
+reuse_merged_scores <- isTRUE(params$reuse_saved_objects) &&
+  file.exists(merged_stage_scores_file)
+
+if (reuse_merged_scores) {
+  srt_stage_merged <- readRDS(merged_stage_scores_file)
+
+  if (!inherits(srt_stage_merged, "Seurat")) {
+    stop("Invalid merged comparison checkpoint: ", merged_stage_scores_file)
+  }
+  cat("Reusing merged RNA module-score checkpoint: ",
+      merged_stage_scores_file, "\n", sep = "")
+
+} else {
+  cat("Constructing merged RNA object from stage-specific Seurat objects.\n")
+  srt_list_rna <- vector("list", length(stage_obj_list))
+  names(srt_list_rna) <- names(stage_obj_list)
+
+  for (i in seq_along(stage_obj_list)) {
+    obj <- stage_obj_list[[i]]
+    stage_name <- names(stage_obj_list)[i]
+
+    if (!"RNA" %in% Assays(obj)) {
+      stop("RNA assay missing from stage object: ", stage_name)
+    }
+    if (!"umap" %in% Reductions(obj)) {
+      stop("UMAP reduction missing from stage object: ", stage_name)
+    }
+    if (!params$stage_col %in% colnames(obj@meta.data)) {
+      stop("Stage column missing from stage object: ", stage_name)
+    }
+
+    DefaultAssay(obj) <- "RNA"
+
+    # Remove previously transferred module scores. Comparison scores will
+    # be recomputed once, using the merged RNA assay as the reference.
+    old_score_cols <- intersect(
+      comparison_modules, colnames(obj@meta.data)
+    )
+    if (length(old_score_cols)) {
+      obj@meta.data[old_score_cols] <- NULL
+    }
+
+    # Ensure unique cell IDs, including in the preserved reductions.
+    obj <- SeuratObject::RenameCells(
+      obj, new.names = paste0("stage", i, "_", colnames(obj))
+    )
+
+    # Preserve Seurat structure, metadata, and dimensional reductions.
+    for (assay in setdiff(Assays(obj), "RNA")) {
+      obj[[assay]] <- NULL
+    }
+    srt_list_rna[[i]] <- obj
+  }
+
+  srt_stage_merged <- if (length(srt_list_rna) == 1L) {
+    srt_list_rna[[1]]
+  } else {
+    merge(
+      x = srt_list_rna[[1]],
+      y = srt_list_rna[-1],
+      merge.dr = TRUE,
+      project = "StageModuleScoreComparison"
+    )
+  }
+  rm(srt_list_rna)
+
+  DefaultAssay(srt_stage_merged) <- "RNA"
+  srt_stage_merged <- JoinLayers(
+    object = srt_stage_merged, assay = "RNA"
+  )
+
+  # Compute comparison scores ONCE on the merged expression data.
+  srt_stage_merged <- add_module_scores_named(
+    obj = srt_stage_merged,
+    gene_lists = marker_genes_list,
+    assay = "RNA",
+    prefix = "",
+    seed = params$seed
+  )
+}
+
+# Validate both new and reused checkpoints before proceeding to plots.
+missing_scores <- setdiff(
+  comparison_modules, colnames(srt_stage_merged@meta.data)
+)
+if (length(missing_scores)) {
+  stop("Merged comparison object is missing module-score columns: ",
+       paste(missing_scores, collapse = ", "))
+}
+if (!params$stage_col %in% colnames(srt_stage_merged@meta.data)) {
+  stop("Stage metadata missing from merged comparison object.")
+}
+if (!"umap" %in% Reductions(srt_stage_merged)) {
+  stop("UMAP reduction missing from merged comparison object.")
+}
+if (!setequal(
+  rownames(Seurat::Embeddings(srt_stage_merged, reduction = "umap")),
+  colnames(srt_stage_merged)
+)) {
+  stop("Merged UMAP does not contain the expected cells.")
+}
+
+expected_cells <- sum(vapply(stage_obj_list, ncol, numeric(1)))
+if (ncol(srt_stage_merged) != expected_cells) {
+  stop("Merged comparison cell count differs from source stages: ",
+       ncol(srt_stage_merged), " versus ", expected_cells)
+}
+
+# Save only newly computed objects, never rewrite on a normal reuse.
+if (!reuse_merged_scores && isTRUE(params$save_merged_stage_rna)) {
+  saveRDS(srt_stage_merged, merged_stage_scores_file)
+  cat("Saved merged comparison checkpoint: ",
+      merged_stage_scores_file, "\n", sep = "")
+}
+
+stage_comparison_counts <- srt_stage_merged@meta.data %>%
+  dplyr::count(.data[[params$stage_col]], name = "n_cells")
+knitr::kable(stage_comparison_counts,
+             caption = "Cell counts in the merged comparison object")
+```
+
+### Module-score comparisons across stages
+
+Each figure uses a single call to `scCustomize::FeaturePlot_scCustom()` with
+`split.by` set to the developmental stage. `split_collect = TRUE` collects the
+legend across the panels. The limits for a module come from its values in the
+**merged** object, and are reused for all stage panels. Different modules
+can have different scales.
+
+```{r stage_split_module_score_plots, echo=TRUE, fig.width=16, fig.height=5.5}
+comparison_figure_dir <- file.path(figure_dir, "stage_comparisons")
+if (isTRUE(params$save_figures)) {
+  dir.create(comparison_figure_dir, recursive = TRUE, showWarnings = FALSE)
+}
+
+# Apply a stable stage order for figure panels (in memory only).
+stage_values <- as.character(
+  srt_stage_merged@meta.data[[params$stage_col]]
+)
+stage_order <- unique(unlist(lapply(stage_obj_list, function(obj) {
+  as.character(unique(obj@meta.data[[params$stage_col]]))
+}), use.names = FALSE))
+stage_order <- stage_order[!is.na(stage_order)]
+stage_order <- c(stage_order, setdiff(unique(stage_values[!is.na(stage_values)]), stage_order))
+if (!length(stage_order)) stop("No stage labels available for plotting.")
+
+srt_stage_merged@meta.data[[params$stage_col]] <- factor(
+  stage_values, levels = stage_order
+)
+
+for (module in intersect(plot_order, comparison_modules)) {
+  scores <- srt_stage_merged@meta.data[[module]]
+  finite_scores <- scores[is.finite(scores)]
+  if (!length(finite_scores)) {
+    warning("No finite module scores for: ", module)
+    next
+  }
+
+  score_limits <- range(finite_scores)
+  if (diff(score_limits) == 0) {
+    epsilon <- max(abs(score_limits[1]) * 0.01, 1e-6)
+    score_limits <- score_limits + c(-epsilon, epsilon)
+  }
+
+  p <- scCustomize::FeaturePlot_scCustom(
+    seurat_object = srt_stage_merged,
+    features = module,
+    reduction = "umap",
+    split.by = params$stage_col,
+    split_collect = TRUE,
+    na_cutoff = NULL,
+    min.cutoff = score_limits[1],
+    max.cutoff = score_limits[2],
+    order = TRUE,
+    pt.size = params$comparison_pt_size,
+    num_columns = length(stage_order),
+    combine = TRUE
+  )
+  p <- 
+
+  p <- p + patchwork::plot_annotation(
+    title = paste0("Module scores: ", module)
+  )
+  print(p)  # Always render the figure in the knitted HTML.
+
+  if (isTRUE(params$save_figures)) {
+    safe_module <- gsub("[^A-Za-z0-9_-]+", "_", module)
+    pdf_file <- file.path(
+      comparison_figure_dir,
+      paste0("module_score_stage_comparison_", safe_module, ".pdf")
+    )
+
+    if (!file.exists(pdf_file) || isTRUE(params$overwrite_comparison_pdfs)) {
+      ggplot2::ggsave(
+        filename = pdf_file,
+        plot = p,
+        width = max(12, 3.8 * length(stage_order)),
+        height = 5.5,
+        units = "in",
+        bg = "white",
+        limitsize = FALSE
+      )
+      cat("Saved comparison PDF: ", pdf_file, "\n", sep = "")
+    } else {
+      cat("Existing comparison PDF preserved: ", pdf_file, "\n", sep = "")
+    }
+  }
+}
 ```
 
 ## Dot plots by stage
@@ -477,41 +711,41 @@ p_atlas_dot_stage
 ## Clustree plots by stage
 
 ```{r stage_clustree_plots, echo=TRUE, fig.width=16, fig.height=6}
-invisible(lapply(names(stage_obj_list), function(nm) {
-  save_module_clustree_series(
-    obj = stage_obj_list[[nm]],
-    module_cols = module_score_cols,
-    prefix = params$clustree_prefix,
-    plot_title_prefix = nm,
-    file_stub_prefix = paste0("clustree_mean_", nm),
-    out_dir = figure_dir,
-    save_figures = params$save_figures,
-    width = 16,
-    height = 6,
-    dpi = params$figure_dpi,
-    print_plots = TRUE#,
+#invisible(lapply(names(stage_obj_list), function(nm) {
+#  save_module_clustree_series(
+#    obj = stage_obj_list[[nm]],
+#    module_cols = module_score_cols,
+#    prefix = params$clustree_prefix,
+#    plot_title_prefix = nm,
+#    file_stub_prefix = paste0("clustree_mean_", nm),
+#    out_dir = figure_dir,
+#    save_figures = params$save_figures,
+#    width = 16,
+ #   height = 6,
+ #   dpi = params$figure_dpi,
+ #   print_plots = TRUE#,
 #    node_colour_aggr = "mean"
-  )
-}))
+ # )
+#}))
 ```
 
 ## Clustree plots for integrated atlas
 
 ```{r integrated_atlas_clustree_plots, echo=TRUE, fig.width=16, fig.height=10}
-save_module_clustree_series(
-  obj = atlas_int,
-  module_cols = plot_order,
-  prefix = params$clustree_prefix,
-  plot_title_prefix = "Integrated atlas",
-  file_stub_prefix = "clustree_integrated_atlas_median",
-  out_dir = figure_dir,
-  save_figures = params$save_figures,
-  width = 16,
-  height = 10,
-  dpi = params$figure_dpi,
-  print_plots = TRUE#,
-#  aggr_fun = "median"
-)
+# save_module_clustree_series(
+#   obj = atlas_int,
+#   module_cols = plot_order,
+#   prefix = params$clustree_prefix,
+#   plot_title_prefix = "Integrated atlas",
+#   file_stub_prefix = "clustree_integrated_atlas_median",
+#   out_dir = figure_dir,
+#   save_figures = params$save_figures,
+#   width = 16,
+#   height = 10,
+#   dpi = params$figure_dpi,
+#   print_plots = TRUE#,
+# #  aggr_fun = "median"
+#)
 ```
 
 ## Integrated atlas summary
@@ -544,13 +778,15 @@ kable(atlas_summary, caption = "Summary of the integrated atlas after adding mod
 output_files <- data.frame(
   object = c(
     "Stage-integrated objects with module scores",
-    "Adult-anchored integrated atlas with module scores"
+    "Adult-anchored integrated atlas with module scores",
+    "Merged stage RNA object with recomputed module scores"
   ),
   file = c(
     stage_scores_file,
-    atlas_scores_file
+    atlas_scores_file,
+    merged_stage_scores_file
   ),
-  exists = file.exists(c(stage_scores_file, atlas_scores_file)),
+  exists = file.exists(c(stage_scores_file, atlas_scores_file, merged_stage_scores_file)),
   stringsAsFactors = FALSE
 )
 

@@ -1,5 +1,5 @@
 ---
-title: "06 — Add SAMap annotations to Seurat metadata"
+title: "09 — Add SAMap annotations to Seurat metadata"
 author: "Francisco Pereira Lobo"
 date: "`r Sys.Date()`"
 output:
@@ -22,7 +22,7 @@ params:
       sm: "sm_"  # Schmidtea mediterranea
       sc: "sc_"  # Schistosoma mansoni
   thresholds:
-    value: [0, 0.15, 0.2, 0.3]
+    value: [0, 0.2]
   metadata_prefix: "samap"
   overwrite_existing_columns: false
   dimplot_reduction: ""  # Empty: automatically prefer UMAP, then t-SNE, then PCA

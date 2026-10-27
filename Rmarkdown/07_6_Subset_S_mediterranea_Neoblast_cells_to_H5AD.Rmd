@@ -19,7 +19,7 @@ params:
     value:
       - "Neoblast"
   root_cluster_id: "Smed_neoblast_"
-  cluster_id_col: "Subcluster.Number"
+  cluster_id_col: "Subcluster.ID"
   final_label_col: "final_label_SAMap"
 
   assay: "RNA"

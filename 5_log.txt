@@ -1,0 +1,91 @@
+[+] Loading gcc  11.3.0  ... 
+[+] Loading HDF5  1.12.2 
+[+] Loading netcdf  4.9.0 
+[-] Unloading gcc  11.3.0  ... 
+[+] Loading gcc  11.3.0  ... 
+[+] Loading openmpi/5.0.5 gcc-11.3.0  ... 
+[+] Loading pcre2  10.40 
+[+] Loading libtiff libraries v4.6.0  ... 
+[+] Loading libwebp 1.6.0-gcc-11.3.0  ... 
+[+] Loading pandoc  2.18  on cn0047 
+[+] Loading TeX 2024 
+[+] Loading R 4.5.2 
+[-] Unloading pandoc  2.18  on cn0047 
+[+] Loading pandoc  2.18  on cn0047 
+[-] Unloading TeX 2024 
+[+] Loading TeX 2024 
+
+=== Mlig_scRNASeq_atlas runtime ===
+Project:            /home/pereiralobof2/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas
+R:                  /usr/local/apps/R/4.5/4.5.2/bin/R
+Python:             /data/pereiralobof2/conda_envs/mlig_scrna_runtime/bin/python
+renv library root:  /vf/users/pereiralobof2/renv_libs
+renv cache:         /vf/users/pereiralobof2/renv_cache
+Cache:              /data/pereiralobof2/.cache
+Target:             scripts/KnitReports.R
+==================================
+
+Running R script: scripts/KnitReports.R
+
+
+processing file: 05_ComputeModuleScores.Rmd
+1/55                                  
+2/55 [setup]                          
+3/55                                  
+4/55 [load_libraries]                 
+5/55                                  
+6/55 [print_parameters]               
+7/55                                  
+8/55 [load_functions]                 
+9/55                                  
+10/55 [prepare_output_dir]             
+11/55                                  
+12/55 [load_objects]                   
+13/55                                  
+14/55 [import_module_score_table]      
+15/55                                  
+16/55 [marker_summary_table]           
+17/55                                  
+18/55 [build_marker_lists]             
+19/55                                  
+20/55 [overlap_integrated_atlas]       
+21/55                                  
+22/55 [overlap_stage_objects]          
+23/55                                  
+24/55 [add_module_scores]              
+25/55                                  
+26/55 [module_score_columns]           
+27/55                                  
+28/55 [stage_module_score_summary]     
+29/55                                  
+30/55 [stage_feature_plots]            
+31/55                                  
+32/55 [merge_stage_rna_for_comparison] 
+33/55                                  
+34/55 [stage_split_module_score_plots] 
+35/55                                  
+36/55 [stage_dot_plots]                
+37/55                                  
+38/55 [integrated_atlas_feature_plot]  
+39/55                                  
+40/55 [integrated_atlas_figs]          
+41/55                                  
+42/55 [integrated_atlas_dotplots]      
+43/55                                  
+44/55 [stage_clustree_plots]           
+45/55                                  
+46/55 [integrated_atlas_clustree_plots]
+47/55                                  
+48/55 [integrated_atlas_summary]       
+49/55                                  
+50/55 [output_files_summary]           
+51/55                                  
+52/55 [figure_file_summary]            
+53/55                                  
+54/55 [session_info]                   
+55/55                                  
+output file: 05_ComputeModuleScores.knit.md
+
+/usr/local/apps/pandoc/2.18/bin/pandoc +RTS -K512m -RTS 05_ComputeModuleScores.knit.md --to html4 --from markdown+autolink_bare_uris+tex_math_single_backslash --output /vf/users/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports/05_ComputeModuleScores.html --lua-filter /vf/users/pereiralobof2/renv_cache/v5/linux-rocky-8.7/R-4.5/x86_64-pc-linux-gnu/rmarkdown/2.31/f34039d57d861d2869cbf9be813ed08e/rmarkdown/rmarkdown/lua/pagebreak.lua --lua-filter /vf/users/pereiralobof2/renv_cache/v5/linux-rocky-8.7/R-4.5/x86_64-pc-linux-gnu/rmarkdown/2.31/f34039d57d861d2869cbf9be813ed08e/rmarkdown/rmarkdown/lua/latex-div.lua --self-contained --variable bs3=TRUE --section-divs --table-of-contents --toc-depth 2 --variable toc_float=1 --variable toc_selectors=h1,h2 --variable toc_collapsed=1 --variable toc_smooth_scroll=1 --variable toc_print=1 --template /vf/users/pereiralobof2/renv_cache/v5/linux-rocky-8.7/R-4.5/x86_64-pc-linux-gnu/rmarkdown/2.31/f34039d57d861d2869cbf9be813ed08e/rmarkdown/rmd/h/default.html --no-highlight --variable highlightjs=1 --variable theme=cosmo --mathjax --variable 'mathjax-url=https://mathjax.rstudio.com/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML' --include-in-header /lscratch/33337633/RtmpotsnwD/rmarkdown-str3908334ef213a3.html --variable code_folding=hide --variable code_menu=1 
+
+Output created: /vf/users/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports/05_ComputeModuleScores.html

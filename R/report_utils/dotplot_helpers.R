@@ -1,5 +1,5 @@
 theme_dotplot_atlas <- function(n_clusters,
-                                cluster_text_size = 14,   # ⬆ bigger cluster labels
+                                cluster_text_size = 14,
                                 module_text_size  = 12,
                                 module_lineheight = 0.92,
                                 cluster_angle      = 45,
@@ -12,7 +12,7 @@ theme_dotplot_atlas <- function(n_clusters,
   }
   
   ggplot2::theme(
-    # no title (as per your rule)
+    # no title
     plot.title = ggplot2::element_blank(),
     
     # CLUSTER LABELS (x-axis after coord_flip)
