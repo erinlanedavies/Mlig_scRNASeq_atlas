@@ -1,0 +1,607 @@
+---
+title: "04_IntegrateSeuratObjects_PreEmbedding_NeuralSubset"
+author: "Francisco Pereira Lobo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: "hide"
+    fig_caption: true
+params:
+  project_root: "/home/hogese/Mlig_scRNASeq_atlas"
+  subset_tag: "Neural_Subset"
+  sct_list_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Neural_Subset/sct_list.rds"
+  merged_sct_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Neural_Subset/srt_obj_norm_scaled_RNA_plus_SCT.rds"
+  sample_id_col: "sample_id"
+  stage_col: "Stage"
+  annotation_file: "/home/hogese/Excel_Spreadsheets/Parsed_annotation.csv"
+  stages: !r c("0-1_days", "3_days", "7_days", "Adult")
+  nfeatures: 3000
+  dims_use: 40
+  k_weight: 30
+  save_intermediate_files: TRUE
+  out_dir: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Neural_Subset/"
+  seed: 42
+---
+
+# Description
+
+This report is the Neural subset version of the pre-embedding SCT integration workflow.
+
+The workflow:
+
+* loads the Neural SCT-transformed sample objects produced by the preceding step
+* verifies that the expected files, metadata, and developmental stages are present
+* selects integration features across samples
+* computes sample-level PCA using the SCT assay
+* prepares the SCT objects for integration
+* performs reference-free RPCA-based SCT integration across the Neural samples
+* saves the integrated object before downstream PCA, nearest-neighbor analysis, clustering, and UMAP
+
+The number of PCA dimensions used for integration is treated as a maximum. The final number of dimensions is capped by the number of PCA dimensions available across all input objects.
+
+Adult samples are included in the Neural integration because Adult is explicitly included in the expected stage set above.
+
+## RMarkdown Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 4,
+  dpi = 150
+)
+
+set.seed(params$seed)
+```
+
+## Load libraries
+
+```{r load_libraries, echo=TRUE}
+library(Seurat)
+library(sctransform)
+library(dplyr)
+library(knitr)
+library(ggplot2)
+```
+
+## Parameters
+
+```{r print_parameters, echo=TRUE}
+str(params)
+```
+
+```{r parameters_table, echo=TRUE}
+param_df <- data.frame(
+  parameter = names(params),
+  value = vapply(params, function(x) paste(x, collapse = ", "), character(1)),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  param_df,
+  caption = "Parameters used by the Neural subset integration report"
+)
+```
+
+## Load helper functions
+
+The integration workflow uses helper functions maintained in the analysis repository. The helper bootstrap is sourced explicitly so this report does not depend on a pre-existing interactive R session.
+
+```{r load_functions, echo=TRUE}
+bootstrap <- file.path(
+  normalizePath(params$project_root, mustWork = TRUE),
+  "R",
+  "source_report_functions.R"
+)
+
+if (!file.exists(bootstrap)) {
+  stop("Bootstrap file not found: ", bootstrap)
+}
+
+source(bootstrap)
+
+helper_files <- c(
+  "io.R",
+  "seurat.R",
+  "integration_sct.R"
+)
+
+source_report_functions(
+  base_dir = params$project_root,
+  rel_dir = "R/report_utils",
+  files = helper_files
+)
+
+helper_paths <- file.path(
+  normalizePath(params$project_root, mustWork = TRUE),
+  "R",
+  "report_utils",
+  helper_files
+)
+
+helper_provenance <- data.frame(
+  helper_file = helper_files,
+  path = helper_paths,
+  exists = file.exists(helper_paths),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  helper_provenance,
+  caption = "Helper scripts sourced for Neural subset integration"
+)
+
+if (!file.exists(params$annotation_file)) {
+  stop("Annotation file not found: ", params$annotation_file)
+}
+
+ann_df <- read.csv(
+  params$annotation_file,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+```
+
+## Explicit file and parameter checks
+
+```{r explicit_file_checks, echo=TRUE}
+cat("Neural subset tag: ", params$subset_tag, "\n", sep = "")
+cat("SCT list file: ", params$sct_list_file, "\n", sep = "")
+cat("Merged SCT file: ", params$merged_sct_file, "\n", sep = "")
+cat("Output directory: ", params$out_dir, "\n", sep = "")
+cat("Requested integration dimensions: ", params$dims_use, "\n", sep = "")
+cat("Integration k.weight: ", params$k_weight, "\n", sep = "")
+
+if (!file.exists(params$sct_list_file)) {
+  stop("sct_list_file not found: ", params$sct_list_file)
+}
+
+if (!file.exists(params$merged_sct_file)) {
+  stop("merged_sct_file not found: ", params$merged_sct_file)
+}
+
+if (length(params$stages) < 2) {
+  stop("At least two expected stages are required.")
+}
+
+if (params$nfeatures < 1) {
+  stop("nfeatures must be greater than zero.")
+}
+
+if (params$dims_use < 2) {
+  stop("dims_use must be at least 2.")
+}
+
+if (params$k_weight < 1) {
+  stop("k_weight must be at least 1.")
+}
+
+out_dir <- normalizePath(
+  params$out_dir,
+  mustWork = FALSE
+)
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Load Neural subset SCT data
+
+```{r load_data, echo=TRUE}
+sample_list <- readRDS(file = params$sct_list_file)
+srt_obj <- readRDS(file = params$merged_sct_file)
+
+gc()
+
+if (!is.list(sample_list) || length(sample_list) < 2) {
+  stop("sample_list must be a list containing at least two sample objects.")
+}
+
+if (is.null(names(sample_list)) || any(!nzchar(names(sample_list)))) {
+  stop("All sample objects in sample_list must have non-empty names.")
+}
+
+if (!params$sample_id_col %in% colnames(srt_obj@meta.data)) {
+  stop("Sample ID column not found in merged SCT object: ", params$sample_id_col)
+}
+
+if (!params$stage_col %in% colnames(srt_obj@meta.data)) {
+  stop("Stage column not found in merged SCT object: ", params$stage_col)
+}
+
+cat("Loaded ", length(sample_list), " Neural SCT sample objects.\n", sep = "")
+cat("Merged SCT object dimensions (features x cells):\n")
+
+sample_list <- lapply(sample_list, function(x) {
+  if (!"SCT" %in% Assays(x)) stop("Missing SCT assay.")
+  DefaultAssay(x) <- "SCT"
+  x
+})
+
+print(dim(srt_obj))
+```
+
+## Input object summary
+
+```{r load_data_table, echo=TRUE}
+load_summary <- data.frame(
+  metric = c(
+    "n_samples",
+    "n_features",
+    "n_cells",
+    "assays",
+    "default_assay"
+  ),
+  value = c(
+    length(sample_list),
+    nrow(srt_obj),
+    ncol(srt_obj),
+    paste(Assays(srt_obj), collapse = ", "),
+    DefaultAssay(srt_obj)
+  ),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  load_summary,
+  caption = "Summary of the Neural subset SCT inputs loaded for integration"
+)
+```
+
+## Input sample and stage summary
+
+```{r input_sample_table, echo=TRUE}
+sample_summary <- data.frame(
+  sample_id = names(sample_list),
+  n_features = vapply(sample_list, nrow, numeric(1)),
+  n_cells = vapply(sample_list, ncol, numeric(1)),
+  stage = vapply(
+    sample_list,
+    function(x) {
+      md <- x@meta.data
+      if (params$stage_col %in% colnames(md)) {
+        unique(as.character(md[[params$stage_col]]))[1]
+      } else {
+        NA_character_
+      }
+    },
+    character(1)
+  ),
+  default_assay = vapply(sample_list, DefaultAssay, character(1)),
+  assays = vapply(
+    sample_list,
+    function(x) paste(Assays(x), collapse = ", "),
+    character(1)
+  ),
+  stringsAsFactors = FALSE
+) %>%
+  arrange(stage, desc(n_cells))
+
+kable(
+  sample_summary,
+  caption = "Per-sample summary before Neural subset integration"
+)
+```
+
+## Validate stage composition
+
+```{r validate_stages, echo=TRUE}
+observed_stages <- sort(unique(na.omit(sample_summary$stage)))
+unexpected_stages <- setdiff(observed_stages, params$stages)
+missing_expected_stages <- setdiff(params$stages, observed_stages)
+
+stage_validation <- data.frame(
+  expected_stage = params$stages,
+  present_in_input = params$stages %in% observed_stages,
+  stringsAsFactors = FALSE
+)
+
+kable(
+  stage_validation,
+  caption = "Expected Neural developmental stages and their presence in the integration input"
+)
+
+if (length(unexpected_stages) > 0) {
+  stop(
+    "Unexpected stage(s) detected in the Neural integration input: ",
+    paste(unexpected_stages, collapse = ", ")
+  )
+}
+
+if (length(missing_expected_stages) > 0) {
+  warning(
+    "Expected stage(s) not represented in the current Neural integration input: ",
+    paste(missing_expected_stages, collapse = ", ")
+  )
+}
+
+cat(
+  "Confirmed: all integration input stages belong to the expected Neural stage set.\n"
+)
+```
+
+## Prepare integration features
+
+```{r select_integration_features, echo=TRUE}
+features_file <- file.path(
+  out_dir,
+  paste0(params$subset_tag, "_integration_features.rds")
+)
+
+if (file.exists(features_file)) {
+  features <- readRDS(features_file)
+  cat("Reusing previously saved integration features:\n")
+  cat(features_file, "\n")
+} else {
+  features <- SelectIntegrationFeatures(
+    object.list = sample_list,
+    nfeatures = params$nfeatures,
+    assay = rep("SCT", length(sample_list))
+  )
+
+  if (isTRUE(params$save_intermediate_files)) {
+    saveRDS(features, file = features_file)
+  }
+}
+
+features <- unique(features)
+
+if (length(features) < 2) {
+  stop("Fewer than two integration features are available.")
+}
+
+feature_summary <- data.frame(
+  metric = c("requested_features", "selected_features"),
+  value = c(params$nfeatures, length(features)),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  feature_summary,
+  caption = "Integration features selected for the Neural subset"
+)
+```
+
+## Compute sample-level PCA for RPCA integration
+
+```{r preprocess_for_integration, echo=TRUE}
+# Set SCT as the default assay
+sample_list <- lapply(sample_list, function(x) {
+  if (!"SCT" %in% Assays(x)) {
+    stop("SCT assay missing from a sample object.")
+  }
+  DefaultAssay(x) <- "SCT"
+  x
+})
+
+# Prepare SCT residuals BEFORE running PCA
+future::plan(future::sequential)
+sample_list <- PrepSCTIntegration(
+  object.list = sample_list,
+  anchor.features = features,
+  verbose = TRUE
+)
+
+integration_list <- vector("list", length(sample_list))
+names(integration_list) <- names(sample_list)
+
+for (nm in names(sample_list)) {
+  x <- sample_list[[nm]]
+
+  features_use <- intersect(features, rownames(x))
+
+  npcs_requested <- min(
+    params$dims_use,
+    ncol(x) - 1L,
+    length(features_use) - 1L
+  )
+
+  if (npcs_requested < 2L) {
+    stop("Too few cells or usable features for PCA in sample: ", nm)
+  }
+
+  integration_list[[nm]] <- RunPCA(
+    x,
+    assay = "SCT",
+    features = features_use,
+    npcs = npcs_requested,
+    seed.use = params$seed,
+    verbose = FALSE
+  )
+}
+
+gc()
+```
+
+## PCA preprocessing summary
+
+```{r preprocess_summary_table, echo=TRUE}
+preprocess_summary <- data.frame(
+  sample_id = names(integration_list),
+  stage = vapply(
+    integration_list,
+    function(x) as.character(unique(x@meta.data[[params$stage_col]]))[1],
+    character(1)
+  ),
+  default_assay = vapply(integration_list, DefaultAssay, character(1)),
+  n_cells = vapply(integration_list, ncol, numeric(1)),
+  n_features = vapply(integration_list, nrow, numeric(1)),
+  pca_dims = vapply(
+    integration_list,
+    function(x) ncol(Embeddings(x, "pca")),
+    numeric(1)
+  ),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  preprocess_summary,
+  caption = "Neural SCT objects after sample-level PCA preprocessing"
+)
+```
+
+## Determine common integration dimensions
+
+```{r determine_integration_dims, echo=TRUE}
+common_dims_available <- min(preprocess_summary$pca_dims)
+dims_use <- min(params$dims_use, common_dims_available)
+
+if (dims_use < 2) {
+  stop("Fewer than two common PCA dimensions are available for integration.")
+}
+
+dims_summary <- data.frame(
+  metric = c(
+    "requested_dimensions",
+    "minimum_available_dimensions",
+    "dimensions_used_for_integration"
+  ),
+  value = c(
+    params$dims_use,
+    common_dims_available,
+    dims_use
+  ),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  dims_summary,
+  caption = "PCA dimensions used for Neural subset integration"
+)
+
+cat("Using ", dims_use, " common PCA dimensions for integration.\n", sep = "")
+```
+
+## Prepare SCT objects for integration
+
+```{r prep_sct, echo=TRUE}
+# Reuse the same PCA-preprocessed object list for SCT preparation.
+future::plan(future::sequential)
+integration_list <- PrepSCTIntegration(
+  object.list = integration_list,
+  anchor.features = features,
+  verbose = TRUE
+)
+
+gc()
+```
+
+## Find RPCA integration anchors
+
+```{r find_anchors, echo=TRUE}
+anchors <- FindIntegrationAnchors(
+  object.list = integration_list,
+  normalization.method = "SCT",
+  anchor.features = features,
+  reduction = "rpca",
+  dims = seq_len(dims_use)
+)
+
+gc()
+```
+
+## Integrate Neural samples without a reference anchor
+
+```{r integrate_all_samples_no_reference, echo=TRUE}
+out_file_name <- file.path(
+  out_dir,
+  paste0(params$subset_tag, "_integrated_preembedding.rds")
+)
+
+if (file.exists(out_file_name)) {
+  atlas_int <- readRDS(out_file_name)
+
+  cat("Reusing previously saved Neural integrated atlas:\n")
+  cat(out_file_name, "\n")
+} else {
+  atlas_int <- IntegrateData(
+    anchorset = anchors,
+    normalization.method = "SCT",
+    dims = seq_len(dims_use),
+    k.weight = params$k_weight
+  )
+
+  gc()
+
+  DefaultAssay(atlas_int) <- "integrated"
+
+  if (isTRUE(params$save_intermediate_files)) {
+    saveRDS(
+      atlas_int,
+      file = out_file_name
+    )
+  }
+}
+```
+
+## Integrated object summary
+
+```{r integrated_atlas_summary, echo=TRUE}
+atlas_summary <- data.frame(
+  metric = c(
+    "n_features",
+    "n_cells",
+    "default_assay",
+    "assays",
+    "integration_dimensions",
+    "integration_k_weight"
+  ),
+  value = c(
+    nrow(atlas_int),
+    ncol(atlas_int),
+    DefaultAssay(atlas_int),
+    paste(Assays(atlas_int), collapse = ", "),
+    dims_use,
+    params$k_weight
+  ),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  atlas_summary,
+  caption = "Summary of the Neural integrated atlas saved before downstream embedding"
+)
+```
+
+## Output files
+
+```{r output_files_summary, echo=TRUE}
+output_files <- data.frame(
+  object = c(
+    "Neural SCT list",
+    "Neural merged SCT object",
+    "Integration features",
+    "Integrated atlas without downstream embedding"
+  ),
+  file = c(
+    params$sct_list_file,
+    params$merged_sct_file,
+    features_file,
+    out_file_name
+  ),
+  exists = file.exists(c(
+    params$sct_list_file,
+    params$merged_sct_file,
+    features_file,
+    out_file_name
+  )),
+  stringsAsFactors = FALSE
+)
+
+kable(
+  output_files,
+  caption = "Output files produced by the Neural subset integration report"
+)
+```
+
+## Session info
+
+```{r session_info, echo=TRUE}
+sessionInfo()
+```

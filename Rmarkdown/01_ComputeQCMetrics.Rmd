@@ -13,11 +13,11 @@ output:
 params:
   
   #path to project
-  project_root: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas"
+  project_root: "/data/hogese/Mlig_scRNASeq_atlas_repro_test"
 
   # How to load input objects
   use_seurat_list: true                    # TRUE: read list RDS; FALSE: load individual RDS using sample table
-  seurat_list_rds: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/seurat_objects_by_sample.rds"
+  seurat_list_rds: "/data/Mlig_scRNA_Seq/seurat_objects_by_sample.rds"
   
   # If use_seurat_list == FALSE, use these to load objects from disk
   sample_table: "" # Same table used in 00_CreateSeuratFromCounts
@@ -40,10 +40,8 @@ params:
   doublet_diet_seurat: TRUE                # if TRUE, remove SCT assay etc after DoubletFinder
 
   # Merged output
-  merged_raw_rds: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/merged_all.rds"
+  merged_raw_rds: "/data/Mlig_scRNA_Seq/merged_all_ogqc.rds"
 
-  use_cached_files: true  # Skip QC and merging if merged_raw_rds exists
-  
   seed: 42
 ---
 
@@ -135,282 +133,118 @@ We support two input modes:
 - Load individual Seurat RDS files using the sample table and seurat_objects_dir.
 
 ```{r load_seurat_objs, echo=TRUE}
+
+# Writing
 seurat_list <- list()
-srt_obj <- NULL
 
-reuse_saved <- isTRUE(params$use_cached_files)
-
-merged_exists <- !is.null(params$merged_raw_rds) &&
-  length(params$merged_raw_rds) == 1L &&
-  !is.na(params$merged_raw_rds) &&
-  nzchar(params$merged_raw_rds) &&
-  file.exists(params$merged_raw_rds)
-
-use_saved_merged <- reuse_saved && merged_exists
-
-if (use_saved_merged) {
+if (isTRUE(params$use_seurat_list)) {
   
-  cat("Loading existing merged Seurat object:\n",
-      params$merged_raw_rds, "\n")
+  cat("Mode 1: load list RDS\n")
   
-  srt_obj <- readRDS(params$merged_raw_rds)
-  
-  if (!inherits(srt_obj, "Seurat")) {
-    stop("Saved merged RDS is not a Seurat object.")
+  if (!file.exists(params$seurat_list_rds)) {
+    stop("use_seurat_list is TRUE but seurat_list_rds does not exist: ",
+         params$seurat_list_rds)
   }
-  
-  cat("Merged object loaded successfully.\n")
-  print(dim(srt_obj))
-  
-  # Load saved per-sample objects for report summaries,
-  # without modifying or saving them.
-  
-  sample_dir <- if (
-    !is.null(params$seurat_objects_dir) &&
-    nzchar(params$seurat_objects_dir)
-  ) {
-    params$seurat_objects_dir
-  } else {
-    dirname(params$merged_raw_rds)
+  seurat_list <- readRDS(params$seurat_list_rds)
+  if (!is.list(seurat_list) || length(seurat_list) == 0) {
+    stop("seurat_list_rds does not contain a nonempty list.")
   }
-  
-  sample_files <- character(0)
-  
-  if (isTRUE(params$use_seurat_list) &&
-      file.exists(params$seurat_list_rds)) {
-    
-    input_list <- readRDS(params$seurat_list_rds)
-    
-    if (!is.list(input_list) ||
-        length(input_list) == 0L ||
-        is.null(names(input_list)) ||
-        anyDuplicated(names(input_list)) ||
-        any(!vapply(input_list, inherits, logical(1), "Seurat"))) {
-      stop("Invalid Seurat object list in: ",
-           params$seurat_list_rds)
-    }
-    
-    sample_ids <- names(input_list)
-    rm(input_list)
-    
-  } else if (!isTRUE(params$use_seurat_list)) {
-    
-    sample_table <- read.table(
-      params$sample_table,
-      sep = "\t",
-      header = TRUE,
-      stringsAsFactors = FALSE,
-      check.names = FALSE
-    )
-    
-    if (!params$sample_id_col %in% names(sample_table)) {
-      stop("Sample ID column not found.")
-    }
-    
-    sample_ids <- as.character(
-      sample_table[[params$sample_id_col]]
-    )
-    
-  } else {
-    
-    sample_ids <- character(0)
-  }
-  
-  if (length(sample_ids) > 0L) {
-    
-    sample_files <- file.path(
-      sample_dir,
-      paste0(sample_ids, ".rds")
-    )
-    
-    if (all(file.exists(sample_files))) {
-      
-      for (i in seq_along(sample_ids)) {
-        seurat_list[[sample_ids[i]]] <- readRDS(
-          sample_files[i]
-        )
-        
-        if (!inherits(seurat_list[[sample_ids[i]]], "Seurat")) {
-          stop("Invalid sample RDS: ", sample_files[i])
-        }
-      }
-      
-      cat("Loaded", length(seurat_list),
-          "individual sample objects for reporting.\n")
-      
-    } else {
-      
-      cat("Some individual sample RDS files are missing.\n")
-      cat("Using merged object for report summaries.\n")
-    }
-  }
+  cat("Loaded Seurat object list from:", params$seurat_list_rds, "\n")
+  cat("Samples:", paste(names(seurat_list), collapse = ", "), "\n")
   
 } else {
   
-  cat("No reusable merged object found,",
-      "or reuse_saved_objects is FALSE.\n")
-  cat("Loading input Seurat objects.\n")
+  cat("Mode 2: load per sample RDS using the sample table\n")
   
-  if (isTRUE(params$use_seurat_list)) {
-    
-    if (!file.exists(params$seurat_list_rds)) {
-      stop("Seurat list RDS not found: ",
-           params$seurat_list_rds)
-    }
-    
-    seurat_list <- readRDS(params$seurat_list_rds)
-    
-    if (!is.list(seurat_list) ||
-        length(seurat_list) == 0L) {
-      stop("Input RDS must contain a nonempty list.")
-    }
-    
-    cat("Loaded Seurat object list from:",
-        params$seurat_list_rds, "\n")
-    
-  } else {
-    
-    # Tab-separated sample table
-    sample_table <- read.table(
-      file = params$sample_table,
-      sep = "\t",
-      header = TRUE,
-      stringsAsFactors = FALSE,
-      check.names = FALSE
-    )
-    
-    sample_id_col <- params$sample_id_col
-    
-    if (is.null(sample_id_col) ||
-        !nzchar(sample_id_col) ||
-        !sample_id_col %in% names(sample_table)) {
-      stop("Invalid sample_id_col.")
-    }
-    
-    sample_ids <- as.character(
-      sample_table[[sample_id_col]]
-    )
-    
-    if (!dir.exists(params$seurat_objects_dir)) {
-      stop("Seurat objects directory not found.")
-    }
-    
-    for (sid in sample_ids) {
-      
-      rds_file <- file.path(
-        params$seurat_objects_dir,
-        paste0(sid, ".rds")
-      )
-      
-      if (!file.exists(rds_file)) {
-        stop("Missing Seurat object: ", rds_file)
-      }
-      
-      seurat_list[[sid]] <- readRDS(rds_file)
-    }
+  sample_table <- read.table(
+    file = params$sample_table,
+    sep = params$sample_table_sep,
+    header = TRUE,
+    stringsAsFactors = FALSE,
+    check.names = FALSE
+  )
+  
+  cat("Sample table loaded with", nrow(sample_table), "rows.\n")
+  
+  sample_id_col <- params$sample_id_col
+  if (is.null(sample_id_col) || !nzchar(sample_id_col)) {
+    stop("params$sample_id_col is empty or NULL.")
+  }
+  if (!sample_id_col %in% colnames(sample_table)) {
+    stop("sample_id_col '", sample_id_col, "' not found in sample_table.")
   }
   
-  if (length(seurat_list) == 0L ||
-      is.null(names(seurat_list)) ||
-      anyDuplicated(names(seurat_list)) ||
-      any(!vapply(seurat_list, inherits, logical(1), "Seurat"))) {
-    stop("Input must be a named list of Seurat objects.")
+  sample_ids <- as.character(sample_table[[sample_id_col]])
+  
+  if (!dir.exists(params$seurat_objects_dir)) {
+    stop("seurat_objects_dir does not exist: ", params$seurat_objects_dir)
+  }
+  
+  for (sid in sample_ids) {
+    rds_file <- file.path(params$seurat_objects_dir, paste0(sid, ".rds"))
+    if (!file.exists(rds_file)) {
+      stop("RDS file for sample '", sid, "' not found at: ", rds_file)
+    }
+    cat("Loading Seurat object for sample:", sid, "from", rds_file, "\n")
+    srt <- readRDS(rds_file)
+    seurat_list[[sid]] <- srt
   }
 }
 
-# ---------------------------------------------------------
-# Report summary (executed every render)
-# ---------------------------------------------------------
+cat("Basic summary\n")
 
-if (length(seurat_list) > 0L) {
-  
-  summary_df <- data.frame(
-    sample_id = names(seurat_list),
-    n_features = vapply(seurat_list, nrow, numeric(1)),
-    n_cells = vapply(seurat_list, ncol, numeric(1)),
-    stringsAsFactors = FALSE
-  )
-} else {
-  
-  # Fall back to merged object metadata if individual
-  # sample objects were unavailable.
-  
-  if (!"orig.ident" %in% colnames(srt_obj@meta.data)) {
-    stop("Cannot build sample summary: orig.ident missing.")
-  }
-  
-  cell_counts <- table(srt_obj$orig.ident)
-  
-  summary_df <- data.frame(
-    sample_id = names(seurat_list),
-    n_features = vapply(seurat_list, nrow, numeric(1)),
-    n_cells = vapply(seurat_list, ncol, numeric(1)),
-    stringsAsFactors = FALSE
-  )
-}
-
-knitr::kable(
-  summary_df,
-  caption = "Seurat objects: features and cells per sample"
+summary_df <- data.frame(
+  sample_id = names(seurat_list),
+  n_features = sapply(seurat_list, nrow),
+  n_cells = sapply(seurat_list, ncol),
+  stringsAsFactors = FALSE
 )
+summary_df
 
 ```
 
 ## Compute QC metrics
 
 ```{r compute_QC_metrics}
-if (use_saved_merged) {
+
+cat("Compute QC metrics (isOutlier) for each sample\n")
+
+QC_params <- list(
+  QC_proxy_vars = params$qc_proxy_vars,
+  nmad_lower = params$nmad_lower,
+  nmad_upper = params$nmad_upper,
+  log = params$qc_log
+)
+
+for (sid in names(seurat_list)) {
+  cat("\nRunning QCReportFilter on sample:", sid, "\n")
+  seurat_list[[sid]] <- QCReportFilter(
+    srt_obj = seurat_list[[sid]],
+    params = QC_params
+  )
+}
+
+
+if (isTRUE(params$run_doublet_detection)) {
+  cat("Doublet detection using DoubletFinder\n")
   
-  cat("Existing merged Seurat object found.\n")
-  cat("Skipping QC calculations and doublet detection.\n")
-  
-} else {
-  
-  cat("Computing QC metrics (isOutlier) for each sample.\n")
-  
-  QC_params <- list(
-    QC_proxy_vars = params$qc_proxy_vars,
-    nmad_lower = params$nmad_lower,
-    nmad_upper = params$nmad_upper,
-    log = params$qc_log
+  doublet_detection_params <- list(
+    diet_seurat = params$doublet_diet_seurat
   )
   
   for (sid in names(seurat_list)) {
-    
-    cat("\nRunning QCReportFilter on sample:", sid, "\n")
-    
-    seurat_list[[sid]] <- QCReportFilter(
+    cat("\nRunning DoubletDetection on sample:", sid, "\n")
+    seurat_list[[sid]] <- DoubletDetection(
       srt_obj = seurat_list[[sid]],
-      params = QC_params
+      params = doublet_detection_params
     )
   }
   
-  if (isTRUE(params$run_doublet_detection)) {
-    
-    cat("Doublet detection using DoubletFinder\n")
-    
-    doublet_detection_params <- list(
-      diet_seurat = params$doublet_diet_seurat
-    )
-    
-    for (sid in names(seurat_list)) {
-      
-      cat("\nRunning DoubletDetection on sample:", sid, "\n")
-      
-      seurat_list[[sid]] <- DoubletDetection(
-        srt_obj = seurat_list[[sid]],
-        params = doublet_detection_params
-      )
-    }
-    
-  } else {
-    
-    cat("run_doublet_detection is FALSE;",
-        "skipping DoubletFinder.\n")
-  }
-  
-  cat("QC processing complete.\n")
+} else {
+  cat("run_doublet_detection is FALSE; skipping DoubletFinder.\n")
 }
+
+cat("Save per sample Seurat objects (updated)\n")
 
 ```
 
@@ -419,103 +253,60 @@ if (use_saved_merged) {
 The seurat objects now have QC data that can be visualized with 03_QCReport.Rmd
 
 ```{r save_updated_seurat_objs, echo=TRUE}
-if (use_saved_merged) {
-  
-  cat("Using previously saved merged Seurat object.\n")
-  cat("No Seurat objects will be rewritten.\n")
-  
-  cat("Merged object dimensions (features x cells):\n")
-  print(dim(srt_obj))
-  
+
+# Reuse seurat_objects_dir if available; otherwise derive from merged_raw_rds directory
+
+out_dir <- if (!is.null(params$seurat_objects_dir) && nzchar(params$seurat_objects_dir)) {
+  params$seurat_objects_dir
+} else {
+  dirname(params$merged_raw_rds)
+}
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (sid in names(seurat_list)) {
+  out_file <- file.path(out_dir, paste0(sid, ".rds"))
+  saveRDS(seurat_list[[sid]], file = out_file)
+  cat("Saved updated Seurat object for sample", sid, "to", out_file, "\n")
+}
+
+if (!is.null(params$merged_raw_rds)) {
+
+cat("Merging Seurat objects\n")
+
+if (length(seurat_list) == 0) {
+  stop("No Seurat objects in seurat_list; cannot merge.")
+}
+
+samples <- names(seurat_list)
+
+if (length(samples) == 1) {
+  srt_obj <- seurat_list[[1]]
+  cat("Only one sample present; merged object will be this sample.\n")
 } else {
   
-  # -------------------------------------------------------
-  # Save updated individual Seurat objects
-  # -------------------------------------------------------
-  
-  out_dir <- if (
-    !is.null(params$seurat_objects_dir) &&
-    nzchar(params$seurat_objects_dir)
-  ) {
-    params$seurat_objects_dir
-  } else {
-    dirname(params$merged_raw_rds)
-  }
-  
-  dir.create(
-    out_dir,
-    recursive = TRUE,
-    showWarnings = FALSE
+#  merge() accepts a list in y and add.cell.ids
+  srt_obj <- merge(
+    x = seurat_list[[1]],
+    y = seurat_list[-1],
+    add.cell.ids = samples,
+    project = "scRNA_Seq_project"
   )
-  
-  for (sid in names(seurat_list)) {
-    
-    out_file <- file.path(
-      out_dir,
-      paste0(sid, ".rds")
-    )
-    
-    saveRDS(
-      seurat_list[[sid]],
-      file = out_file
-    )
-    
-    cat("Saved updated Seurat object for sample",
-        sid, "to", out_file, "\n")
-  }
-  
-  # -------------------------------------------------------
-  # Merge Seurat objects
-  # -------------------------------------------------------
-  
-  cat("\nMerging Seurat objects\n")
-  
-  if (length(seurat_list) == 0L) {
-    stop("No Seurat objects available for merging.")
-  }
-  
-  samples <- names(seurat_list)
-  
-  if (length(samples) == 1L) {
-    
-    srt_obj <- seurat_list[[1]]
-    
-    cat("Only one sample present.\n")
-    
-  } else {
-    
-    srt_obj <- merge(
-      x = seurat_list[[1]],
-      y = seurat_list[-1],
-      add.cell.ids = samples,
-      project = "scRNA_Seq_project"
-    )
-  }
-  
-  cat("Merged object dimensions (features x cells):\n")
-  print(dim(srt_obj))
-  
-  # -------------------------------------------------------
-  # Save merged object
-  # -------------------------------------------------------
-  
-  if (!is.null(params$merged_raw_rds) &&
-      nzchar(params$merged_raw_rds)) {
-    
-    dir.create(
-      dirname(params$merged_raw_rds),
-      recursive = TRUE,
-      showWarnings = FALSE
-    )
-    
-    saveRDS(
-      srt_obj,
-      file = params$merged_raw_rds
-    )
-    
-    cat("Saved merged object to:",
-        params$merged_raw_rds, "\n")
-  }
+}
+
+cat("Merged object dimensions (features x cells):\n")
+print(dim(srt_obj))
+
+# Create filtered version based on isOutlier if available
+
+cat("Saving merged objects\n")
+
+dir.create(dirname(params$merged_raw_rds), recursive = TRUE, showWarnings = FALSE)
+
+saveRDS(srt_obj, file = params$merged_raw_rds)
+
+cat("Saved merged object to :", params$merged_raw_rds, "\n")
+
 }
 
 ```

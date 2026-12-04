@@ -1,0 +1,109 @@
+---
+title: "Neural Subset Pipeline"
+author: "Samantha Hoge"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  subset_tag: "Neural_Subset"
+  cluster_col: "alllibraries_res1.6_sub35_0.2_sub27_0.1"
+  target_cluster: [4, 8, 11, 22, 25, 29, 33, 43]
+  sample_id_col: "sample_id"
+  seed: 42
+  base_out_dir: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito"
+  srt_rds: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/New_Analysis_obj_subclustering.rds"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(Seurat)
+
+subset_tag     <- params$subset_tag
+cluster_col    <- params$cluster_col
+target_cluster <- params$target_cluster
+sample_id_col  <- params$sample_id_col
+seed           <- params$seed
+
+out_dir <- file.path(params$base_out_dir, subset_tag)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+subset_rds     <- file.path(out_dir, paste0(subset_tag, "_RNA_subset.rds"))
+sct_list_rds   <- file.path(out_dir, paste0(subset_tag, "_sct_list.rds"))
+merged_sct_rds <- file.path(out_dir, paste0(subset_tag, "_merged_sct.rds"))
+```
+
+# Loading the Seurat Object
+```{r load-data}
+srt <- readRDS(params$srt_rds)
+```
+
+# Parameters
+```{r define-parameters}
+str(params)
+
+param_df <- data.frame(
+  parameter = names(params),
+  value = vapply(params, function(x) paste(x, collapse = ", "), character(1)),
+  stringsAsFactors = FALSE
+)
+
+knitr::kable(
+  param_df,
+  caption = "Parameters used for neural subset"
+)
+```
+
+# QC to ensure the column names you expect exist
+```{r set-seed-and-checks}
+set.seed(seed)
+
+if (!cluster_col %in% colnames(srt@meta.data)) {
+  stop("Cluster column not found: ", cluster_col)
+}
+if (!sample_id_col %in% colnames(srt@meta.data)) {
+  stop("Sample ID column not found: ", sample_id_col)
+}
+if (!"percent.mito" %in% colnames(srt@meta.data)) {
+  stop("percent.mito column not found in metadata")
+}
+```
+
+# Subset the desired cells by cluster
+```{r subset-cells}
+Idents(srt) <- cluster_col
+cells_keep <- WhichCells(srt, idents = as.character(target_cluster))
+
+sub_srt <- subset(srt, cells = cells_keep)
+DefaultAssay(sub_srt) <- "RNA"
+```
+
+```{r save-subset}
+saveRDS(sub_srt, file = subset_rds)
+cat("Saved subset object to:\n", subset_rds, "\n")
+```
+
+```{r keep-rna-only}
+# Keep only the RNA assay for downstream SCT computation
+DefaultAssay(sub_srt) <- "RNA"
+
+sub_srt <- DietSeurat(
+  sub_srt,
+  assays = "RNA",
+  dimreducs = c("umap"),
+  graphs = c("integrated_nn", "integrated_snn"),
+  misc = TRUE
+)
+
+DefaultAssay(sub_srt) <- "RNA"
+```
+
+```{r save-final-subset}
+saveRDS(sub_srt, file = subset_rds)
+cat("Saved subset object to:\n", subset_rds, "\n")
+```
+
+# Notes
+
+* This script subsets neural clusters from the integrated object.
+* It keeps the RNA assay only, which is appropriate for downstream SCT recomputation.
+* If you do not want to preserve the original UMAP, set `dimreducs = NULL`.

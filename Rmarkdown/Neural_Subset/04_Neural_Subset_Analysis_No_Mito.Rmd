@@ -1,0 +1,760 @@
+---
+title: "Neural Subset Post-Integration Analysis"
+author: "Samantha Hoge"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: "hide"
+    fig_caption: true
+params:
+  project_root: "/home/hogese/Mlig_scRNASeq_atlas/"
+  subset_tag: "Neural_Subset"
+  integrated_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Neural_Subset/Neural_Subset_integrated_preembedding.rds"
+  output_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Neural_Subset/Neural_integrated_merged.rds"
+  out_dir: "/home/hogese/Subset_SEH_No_Mito/Neural_Subset/"
+  featureplot_dir: "/home/hogese/Subset_SEH_No_Mito/Neural_Subset/FeaturePlots/"
+  deg_csv: "/home/hogese/Excel_Spreadsheets/Neural_DEGs.csv"
+  plot_helpers: "/home/hogese/00_plot_helpers.R"
+  cluster_res: 0.6
+  cluster_resolutions: !r c(0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0)
+  npcs: 100
+  dims_use: 25
+  min_dist: 0.1
+  logfc_threshold_inclusive: 0.25
+  min_pct_inclusive: 0
+  logfc_threshold_exclusive: 2
+  min_pct_exclusive: 0.1
+  pct_ratio_threshold: 4
+  module_seed: 42
+  figure_dpi: 300
+  seed: 42
+---
+
+# Description
+
+This report performs post-integration analysis of the neural subset.
+It starts from the integrated pre-embedding Seurat object produced by the preceding integration step and performs:
+
+* PCA and an elbow-plot assessment
+* nearest-neighbor graph construction
+* multi-resolution clustering and clustree visualization
+* UMAP embedding at the selected clustering resolution
+* integration diagnostics by sample and developmental stage
+* comparison of new clusters with the parent-atlas cluster assignments
+* RNA-based inclusive and exclusive differential-expression analyses
+* transcript-based feature plots
+* final object export and session-information capture
+
+The neural subset retains developmental-stage structure, including adult samples, as defined by the upstream workflow.
+
+## Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 7
+)
+
+set.seed(params$seed)
+out_dir <- params$out_dir
+cluster_res <- params$cluster_res
+cluster_col <- paste0(
+  "sct_neural_snn_res.",
+  format(cluster_res, trim = TRUE, scientific = FALSE)
+)
+```
+
+## Libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(clustree)
+library(scCustomize)
+library(openxlsx)
+library(tidyr)
+library(patchwork)
+library(knitr)
+library(grid)
+library(sctransform)
+```
+
+## Parameters
+
+```{r parameters}
+str(params)
+
+param_df <- data.frame(
+  parameter = names(params),
+  value = vapply(params, function(x) paste(x, collapse = ", "), character(1)),
+  stringsAsFactors = FALSE
+)
+
+knitr::kable(
+  param_df,
+  caption = "Parameters used for neural subset post-integration analysis"
+)
+```
+
+## Load project and plotting helpers
+
+```{r load_helpers}
+bootstrap <- file.path(
+  normalizePath(params$project_root, mustWork = TRUE),
+  "R",
+  "source_report_functions.R"
+)
+
+if (!file.exists(bootstrap)) {
+  stop("Bootstrap file not found: ", bootstrap)
+}
+
+source(bootstrap)
+
+source_report_functions(
+  base_dir = params$project_root,
+  rel_dir = "R/report_utils",
+  files = c(
+    "io.R",
+    "seurat.R",
+    "umap_helpers.R"
+  )
+)
+
+if (!file.exists(params$plot_helpers)) {
+  stop("Plot helper file not found: ", params$plot_helpers)
+}
+
+source(params$plot_helpers)
+
+required_functions <- c(
+  "ElbowPlot_scCustom",
+  "DimPlot_scCustom",
+  "FeaturePlot_scCustom",
+  "clean_umap_theme",
+  "add_umap_compass",
+  "add_halo_labels",
+  "make_feature_plot",
+  "make_module_plot",
+  "run_deg_pipeline",
+  "write_deg_workbook_by_cluster"
+)
+
+missing_functions <- required_functions[
+  !vapply(required_functions, exists, logical(1), mode = "function")
+]
+
+if (length(missing_functions) > 0) {
+  stop(
+    "Required helper function(s) were not loaded: ",
+    paste(missing_functions, collapse = ", "),
+    ". Add the repository helper file containing the missing function(s) to the source_report_functions() file list."
+  )
+}
+```
+
+## File checks
+
+```{r file_checks}
+required_files <- c(
+  params$integrated_file,
+  params$deg_csv,
+  params$annotation_file
+)
+
+missing_files <- required_files[!file.exists(required_files)]
+
+if (length(missing_files) > 0) {
+  stop(
+    "Required input file(s) not found:\n",
+    paste(missing_files, collapse = "\n")
+  )
+}
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(params$featureplot_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Load integrated neural subset object
+
+```{r load_object}
+Neural_Subset <- readRDS(params$integrated_file)
+
+if (!"integrated" %in% Assays(Neural_Subset)) {
+  stop("Integrated assay not found in input object.")
+}
+
+if (!"RNA" %in% Assays(Neural_Subset)) {
+  stop("RNA assay not found in input object.")
+}
+
+DefaultAssay(Neural_Subset) <- "integrated"
+
+cat("Input object:\n", params$integrated_file, "\n\n")
+cat("Dimensions (features x cells):\n")
+print(dim(Neural_Subset))
+cat("\nAssays:\n")
+print(Assays(Neural_Subset))
+```
+
+## Input metadata checks
+
+```{r metadata_checks}
+required_metadata <- c(
+  "sample_id",
+  "Stage",
+  "alllibraries_res1.6_sub35_0.2_sub27_0.1"
+)
+
+missing_metadata <- setdiff(required_metadata, colnames(Neural_Subset@meta.data))
+
+if (length(missing_metadata) > 0) {
+  stop(
+    "Required metadata column(s) missing: ",
+    paste(missing_metadata, collapse = ", ")
+  )
+}
+
+metadata_summary <- data.frame(
+  metric = c(
+    "n_cells",
+    "n_features",
+    "n_samples",
+    "n_stages"
+  ),
+  value = c(
+    ncol(Neural_Subset),
+    nrow(Neural_Subset),
+    dplyr::n_distinct(Neural_Subset$sample_id),
+    dplyr::n_distinct(Neural_Subset$Stage)
+  )
+)
+
+kable(metadata_summary, caption = "Input neural subset summary")
+```
+
+## PCA, neighbors, and clustering
+
+
+```{r pca_elbow}
+DefaultAssay(Neural_Subset) <- "integrated"
+
+Neural_Subset <- RunPCA(
+  Neural_Subset,
+  npcs = params$npcs,
+  seed.use = params$seed,
+  verbose = FALSE,
+  reduction.name = "sct_neural_pca"
+)
+
+npcs_computed <- ncol(Embeddings(Neural_Subset, "sct_neural_pca"))
+
+if (npcs_computed < params$npcs) {
+  stop("Only ", npcs_computed, " PCs were computed; requested ", params$npcs, ".")
+}
+
+p_elbow <- Seurat::ElbowPlot(
+  Neural_Subset,
+  ndims = params$npcs,
+  reduction = "sct_neural_pca"
+)
+
+print(p_elbow)
+
+ggsave(
+  filename = file.path(out_dir, "Neural_Subset_Elbow_100PCs.png"),
+  plot = p_elbow,
+  width = 12,
+  height = 6,
+  units = "in",
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+```
+
+``` {r findneighborsandclusters}
+if (params$dims_use < 2) {
+  stop("Too few PCA dimensions are available for neighbors and UMAP.")
+}
+
+cat("Requested PCA dimensions:", params$npcs, "\n")
+cat("Dimensions used downstream:", params$dims_use, "\n")
+
+Neural_Subset <- FindNeighbors(
+  Neural_Subset,
+  reduction = "sct_neural_pca",
+  dims = seq_len(params$dims_use),
+  graph.name = c("sct_neural_nn", "sct_neural_snn")
+)
+
+Neural_Subset <- FindClusters(
+  Neural_Subset,
+  graph.name = "sct_neural_snn",
+  resolution = params$cluster_resolutions
+)
+
+p_tree <- clustree(
+  Neural_Subset,
+  prefix = "sct_neural_snn_res."
+)
+
+print(p_tree)
+
+ggsave(
+  filename = file.path(out_dir, "Neural_Subset_Clustree.png"),
+  plot = p_tree,
+  width = 18,
+  height = 12,
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+```
+
+## Select analysis resolution
+
+```{r selected_resolution}
+if (!cluster_col %in% colnames(Neural_Subset@meta.data)) {
+  stop("Selected clustering column not found: ", cluster_col)
+}
+
+Idents(Neural_Subset) <- cluster_col
+
+cluster_count_table <- as.data.frame(
+  table(Neural_Subset@meta.data[[cluster_col]])
+)
+
+colnames(cluster_count_table) <- c("Cluster", "Cell_Count")
+
+kable(
+  cluster_count_table,
+  caption = paste0("Cell counts at selected clustering resolution ", cluster_res)
+)
+```
+
+## UMAP
+
+```{r umap}
+Neural_Subset <- RunUMAP(
+  Neural_Subset,
+  reduction = "sct_neural_pca",
+  dims = seq_len(params$dims_use),
+  reduction.name = "sct_neural_umap",
+  min.dist = params$min_dist
+)
+
+p_umap <- DimPlot_scCustom(
+  Neural_Subset,
+  reduction = "sct_neural_umap",
+  group.by = cluster_col,
+  aspect_ratio = 1,
+  label = FALSE
+) +
+  theme_no_axes +
+  clean_umap_theme(legend_pos = "none", title = FALSE) +
+  coord_fixed(clip = "off")
+
+p_umap <- add_halo_labels(
+  obj = Neural_Subset,
+  p = p_umap,
+  reduction = "sct_neural_umap",
+  cluster_col = cluster_col,
+  size = 3
+)
+
+p_umap <- add_umap_compass(
+  p_umap,
+  hjust_x = -0.02
+)
+
+p_umap <- p_umap +
+  ggtitle("Neural subset") +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 16,
+      face = "bold"
+    )
+  )
+
+print(p_umap)
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    paste0("Neural_Subset_Clusters_res", cluster_res, ".png")
+  ),
+  plot = p_umap,
+  width = 7,
+  height = 7,
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+
+p_umap_2 <- DimPlot_scCustom(
+  Neural_Subset,
+  reduction = "sct_neural_umap",
+  group.by = cluster_col,
+  aspect_ratio = 1,
+  label = FALSE
+) +
+  theme_no_axes +
+  clean_umap_theme(legend_pos = "none", title = FALSE) +
+  coord_fixed(clip = "off")
+
+p_umap_2 <- add_umap_compass(
+  p_umap_2,
+  hjust_x = -0.02
+)
+
+p_umap_2 <- p_umap_2 +
+  ggtitle("Neural subset") +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 16,
+      face = "bold"
+    )
+  )
+
+print(p_umap_2)
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    paste0("Neural_Subset_Clusters_res", cluster_res, "unlabeled.png")
+  ),
+  plot = p_umap_2,
+  width = 7,
+  height = 7,
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+```
+
+## Integration diagnostics
+
+### UMAP by sample
+
+```{r umap_by_sample}
+p_sample <- DimPlot_scCustom(
+  Neural_Subset,
+  reduction = "sct_neural_umap",
+  group.by = "sample_id",
+  label = FALSE,
+  aspect_ratio = 1
+) +
+  coord_fixed()
+
+print(p_sample)
+
+ggsave(
+  filename = file.path(out_dir, "Neural_Subset_UMAP_by_Sample.png"),
+  plot = p_sample,
+  width = 8,
+  height = 7,
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+```
+
+### UMAP by developmental stage
+
+```{r umap_by_stage}
+p_stage <- DimPlot_scCustom(
+  Neural_Subset,
+  reduction = "sct_neural_umap",
+  group.by = "Stage",
+  label = FALSE,
+  aspect_ratio = 1
+) +
+  coord_fixed()
+
+print(p_stage)
+
+ggsave(
+  filename = file.path(out_dir, "Neural_Subset_UMAP_by_Stage.png"),
+  plot = p_stage,
+  width = 8,
+  height = 7,
+  dpi = params$figure_dpi,
+  bg = "white"
+)
+```
+
+### Sample contribution to clusters
+
+```{r sample_cluster_composition}
+sample_cluster_counts <- Neural_Subset@meta.data %>%
+  count(.data[[cluster_col]], sample_id, name = "cell_count")
+
+sample_cluster_proportions <- sample_cluster_counts %>%
+  group_by(.data[[cluster_col]]) %>%
+  mutate(
+    proportion = cell_count / sum(cell_count)
+  ) %>%
+  ungroup()
+
+sample_cluster_table <- sample_cluster_proportions %>%
+  arrange(.data[[cluster_col]], desc(proportion))
+
+kable(
+  head(sample_cluster_table, 100),
+  caption = "Sample contributions to selected Neural clusters (full table saved below)"
+)
+
+write.table(
+  sample_cluster_table,
+  file = file.path(out_dir, "Neural_Subset_Sample_Cluster_Composition.tsv"),
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+```
+
+## Comparison with parent-atlas clustering
+
+```{r parent_cluster_comparison}
+old_cluster_col <- "alllibraries_res1.6_sub35_0.2_sub27_0.1"
+
+new_cluster_counts <- table(
+  New_Cluster = Neural_Subset@meta.data[[cluster_col]],
+  Parent_Cluster = Neural_Subset@meta.data[[old_cluster_col]]
+)
+
+new_cluster_proportions <- prop.table(
+  new_cluster_counts,
+  margin = 1
+)
+
+counts_df <- as.data.frame.matrix(new_cluster_counts)
+counts_df <- cbind(
+  New_Cluster = rownames(counts_df),
+  counts_df
+)
+rownames(counts_df) <- NULL
+
+proportions_df <- as.data.frame.matrix(new_cluster_proportions)
+proportions_df <- cbind(
+  New_Cluster = rownames(proportions_df),
+  proportions_df
+)
+rownames(proportions_df) <- NULL
+
+kable(
+  counts_df,
+  caption = "Cell counts linking selected Neural clusters to parent-atlas clusters"
+)
+
+excel_file <- file.path(
+  out_dir,
+  paste0("Neural_New_vs_Parent_Cluster_Comparison_res", cluster_res, ".xlsx")
+)
+
+wb <- createWorkbook()
+
+addWorksheet(wb, "Cell_Counts")
+writeData(wb, "Cell_Counts", counts_df)
+
+addWorksheet(wb, "Cell_Proportions")
+writeData(wb, "Cell_Proportions", proportions_df)
+
+header_style <- createStyle(
+  textDecoration = "bold",
+  halign = "center",
+  valign = "center",
+  border = "bottom"
+)
+
+addStyle(
+  wb,
+  "Cell_Counts",
+  header_style,
+  rows = 1,
+  cols = 1:ncol(counts_df),
+  gridExpand = TRUE
+)
+
+addStyle(
+  wb,
+  "Cell_Proportions",
+  header_style,
+  rows = 1,
+  cols = 1:ncol(proportions_df),
+  gridExpand = TRUE
+)
+
+addStyle(
+  wb,
+  "Cell_Proportions",
+  createStyle(numFmt = "0.0%"),
+  rows = 2:(nrow(proportions_df) + 1),
+  cols = 2:ncol(proportions_df),
+  gridExpand = TRUE
+)
+
+freezePane(wb, "Cell_Counts", firstRow = TRUE)
+freezePane(wb, "Cell_Proportions", firstRow = TRUE)
+
+setColWidths(
+  wb,
+  "Cell_Counts",
+  cols = 1:ncol(counts_df),
+  widths = "auto"
+)
+
+setColWidths(
+  wb,
+  "Cell_Proportions",
+  cols = 1:ncol(proportions_df),
+  widths = "auto"
+)
+
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+## Prepare RNA assay for differential expression
+
+```{r deg_setup}
+Idents(Neural_Subset) <- cluster_col
+DefaultAssay(Neural_Subset) <- "RNA"
+Neural_Subset[["RNA"]] <- JoinLayers(Neural_Subset[["RNA"]])
+
+Neural_Subset$neural_cluster <- paste0(
+  "neural_",
+  Neural_Subset[[cluster_col]][, 1]
+)
+
+Idents(Neural_Subset) <- "neural_cluster"
+```
+
+## Inclusive DEGs
+
+```{r inclusive_degs}
+inclusive_deg_neural <- run_deg_pipeline(
+  Neural_Subset,
+  ann_df,
+  logfc.threshold = params$logfc_threshold_inclusive,
+  min.pct = params$min_pct_inclusive
+)
+
+inclusive_deg_file <- file.path(
+  out_dir,
+  paste0("Neural_", cluster_res, "_Inclusive_DEGs_ByCluster.xlsx")
+)
+
+write_deg_workbook_by_cluster(
+  inclusive_deg_neural,
+  inclusive_deg_file,
+  sheet_prefix = "neural"
+)
+```
+
+## Exclusive DEGs
+
+```{r exclusive_degs}
+exclusive_deg_neural <- run_deg_pipeline(
+  Neural_Subset,
+  ann_df,
+  logfc.threshold = params$logfc_threshold_exclusive,
+  min.pct = params$min_pct_exclusive
+) %>%
+  dplyr::filter(
+    pct_ratio >= params$pct_ratio_threshold |
+      is.infinite(pct_ratio)
+  )
+
+exclusive_deg_file <- file.path(
+  out_dir,
+  paste0("Neural_", cluster_res, "_Exclusive_DEGs_ByCluster.xlsx")
+)
+
+write_deg_workbook_by_cluster(
+  exclusive_deg_neural,
+  exclusive_deg_file,
+  sheet_prefix = "neural"
+)
+```
+
+## Transcript-based feature plots
+
+```{r transcript_feature_plots}
+Neural_DEGs <- read_csv(
+  params$deg_csv,
+  show_col_types = FALSE
+)
+
+if (!"Gene ID" %in% colnames(Neural_DEGs)) {
+  stop("The Neural DEG file must contain a 'Gene ID' column.")
+}
+
+genes <- unique(Neural_DEGs$`Gene ID`)
+
+for (gene in genes) {
+  gene_title <- gene
+  gene_dash <- gsub("_", "-", gene)
+
+  p <- make_feature_plot(
+    srt = Neural_Subset,
+    gene_dash = gene_dash,
+    gene_title = gene_title,
+    reduction = "sct_neural_umap"
+  )
+
+  if (is.null(p)) next
+
+  ggsave(
+    filename = file.path(
+      params$featureplot_dir,
+      paste0(gene_title, "_FeaturePlot.png")
+    ),
+    plot = p,
+    width = 6,
+    height = 6,
+    dpi = params$figure_dpi,
+    bg = "white"
+  )
+
+  ggsave(
+    filename = file.path(
+      params$featureplot_dir,
+      paste0(gene_title, "_FeaturePlot.pdf")
+    ),
+    plot = p,
+    width = 7,
+    height = 7,
+    units = "in",
+    bg = "white"
+  )
+}
+```
+
+## Save final object
+
+```{r save_object}
+saveRDS(
+  Neural_Subset,
+  file = params$output_file
+)
+
+if (!file.exists(params$output_file)) {
+  stop("Final Neural Seurat object was not successfully written.")
+}
+
+cat("Final Neural object saved to:\n", params$output_file, "\n")
+```
+
+## Session information
+
+```{r session_info}
+sessionInfo()
+```
