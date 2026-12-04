@@ -1,0 +1,476 @@
+---
+title: "05 — No-mito final atlas figures, module annotations, and DEGs"
+author: "Samantha Hoge and Francisco Pereira Lobo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+params:
+  helper_file: "/home/hogese/00_plot_helpers.R"
+  input_file: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/04_NoMito_AllLibraries_RPCA/nomito_final_subclustered.rds"
+  settings_file: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/04_NoMito_AllLibraries_RPCA/integration_subcluster_settings.rds"
+  data_dir: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/05_NoMito_FinalFigures"
+  figure_root: "/home/hogese/NewAnalysisSEH"
+  module_key_file: "/home/hogese/Excel_Spreadsheets/All_Modules_and_Colors.csv"
+  exclusive_module_file: "/home/hogese/Excel_Spreadsheets/Exclusive_Updated_Modules_and_Colors.csv"
+  sample_color_file: "/home/hogese/Mlig_scRNASeq_atlas/data/metadata/sample_color_codes.tsv"
+  stage_color_file: "/home/hogese/Mlig_scRNASeq_atlas/data/metadata/stage_color_codes.tsv"
+  sample_raw_col: "sample_id"
+  annotation_file: "/home/hogese/Excel_Spreadsheets/Parsed_annotaion.csv"
+  selected_deg_file: "/home/hogese/Excel_Spreadsheets/Selected_DEGs.csv"
+  cell_score_cutoff: 0.25
+  pct_cutoff: 0.20
+  # compute: rerun both analyses; reuse: require this report's matching checkpoint;
+  # skip: produce atlas/module figures only. No hidden rerun or cache fallback.
+  deg_action: "compute"
+  export_deg_featureplots: true
+  selected_deg_report: false
+  gene_halo_labels: true
+  save_pdf: false
+  dpi: 300
+  seed: 42
+---
+
+## Scope and outputs
+
+Load the selected subclustered atlas from report 04. Integration, PCA, clustering,
+UMAP, and module scoring are not repeated. Your helper file is sourced once in
+this independent report. WTA module annotations are computed for the final
+combined clustering; system-level annotations and figures are omitted.
+
+Cluster and module-annotation UMAPs are exported with halo labels and as clean
+unlabeled figures. Stage/sample plots retain their table-defined colors. Module
+score FeaturePlots use your make_module_plot helper and NEVER receive halo
+labels: their labeled versions have only a title and color legend; their
+unlabeled versions omit those. UMAP compass formatting uses your helpers.
+
+The ONLY module dotplot is the exclusive-module make_module_dotplot output,
+filtered to avg.exp.scaled >= 0, flipped to modules on Y/clusters on X, with
+your supplied five-color gradient. No alternative mean-score dotplot is created.
+The CSV of dotplot data describes the filtered display; full module score
+summaries are exported separately.
+
+Inclusive/exclusive DEG analyses, annotated workbooks, module statistics,
+proportions, and the union of all DEG FeaturePlots are retained from your scripts.
+The selected-DEG workbook is optional because it depends on your separate list.
+Set deg_action to skip for figures only, or reuse to use this report's existing
+checkpoint after verifying the same RNA normalization/input. Exporting every DEG
+can produce many thousands of plots; there is no hidden top-N cutoff.
+
+All RDS objects and intermediate settings go to data_dir. All plots, CSVs,
+Excel workbooks, and figure manifests go under figure_root/analysis_tag.
+Repeated renders replace the named outputs; existing source scripts stay intact.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE,
+  fig.width = 10, fig.height = 8)
+library(Seurat)
+library(future)
+library(scCustomize)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+library(patchwork)
+library(openxlsx)
+library(shadowtext)
+future::plan(future::sequential)
+set.seed(params$seed)
+stopifnot(file.exists(params$helper_file), file.exists(params$input_file),
+  file.exists(params$settings_file), params$deg_action %in% c("compute", "reuse", "skip"))
+source(params$helper_file, local = knitr::knit_global())
+required_helpers <- c("add_wta_annotation", "make_module_plot", "make_module_dotplot",
+  "format_module_title", "add_halo_labels", "add_umap_compass", "clean_umap_theme",
+  "plot_group_cluster_proportions")
+if (params$deg_action != "skip") required_helpers <- c(required_helpers,
+  "process_deg_table", "write_deg_workbook_by_cluster", "sort_cluster_ids_numeric")
+if (params$export_deg_featureplots && params$deg_action != "skip")
+  required_helpers <- c(required_helpers, "make_feature_plot")
+if (params$selected_deg_report && params$deg_action != "skip")
+  required_helpers <- c(required_helpers, "make_selected_deg_report")
+missing_helpers <- required_helpers[!vapply(required_helpers, exists, logical(1), mode = "function")]
+if (length(missing_helpers)) stop("Missing helpers: ", paste(missing_helpers, collapse = ", "))
+stopifnot(exists("theme_no_axes"),
+  all(c("obj", "p", "reduction", "cluster_col") %in% names(formals(add_halo_labels))))
+settings <- readRDS(params$settings_file)
+srt <- readRDS(params$input_file)
+cluster_col <- settings$final_cluster_col
+analysis_tag <- settings$analysis_tag
+module_cols <- settings$module_cols
+reduction_use <- "umap.alllibraries"
+stopifnot(inherits(srt, "Seurat"), length(cluster_col) == 1L,
+  cluster_col %in% names(srt[[]]), !anyNA(srt[[]][[cluster_col]]),
+  reduction_use %in% Reductions(srt), all(module_cols %in% names(srt[[]])),
+  identical(rownames(Embeddings(srt, reduction_use)), rownames(srt[[]])))
+DefaultAssay(srt) <- "RNA"
+if (inherits(srt[["RNA"]], "Assay5")) srt <- JoinLayers(srt, assay = "RNA")
+stopifnot("data" %in% Layers(srt[["RNA"]]))
+Idents(srt) <- cluster_col
+final_dir <- file.path(params$figure_root, analysis_tag)
+folders <- setNames(file.path(final_dir, c("UMAPs", "Module_Plots", "Proportions",
+  "DEG_FeaturePlots", "CSVs", "Excel")), c("umap", "modules", "proportions", "genes", "csv", "excel"))
+for (folder in c(params$data_dir, folders)) dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(fig.path = paste0(final_dir, "/report_"))
+checkpoint <- function(x, name) {
+  path <- file.path(params$data_dir, name)
+  tmp <- tempfile("saving_", tmpdir = params$data_dir, fileext = ".rds")
+  on.exit(unlink(tmp), add = TRUE)
+  saveRDS(x, tmp, compress = FALSE)
+  if (!file.rename(tmp, path)) stop("Could not finalize ", path)
+  invisible(path)
+}
+safe_stem <- function(x) gsub("[^A-Za-z0-9_-]+", "_", x)
+save_figure <- function(p, stem, folder, width = 11, height = 8) {
+  for (ext in c("png", if (params$save_pdf) "pdf"))
+    ggsave(file.path(folder, paste0(stem, ".", ext)), p, width = width,
+      height = height, dpi = params$dpi, bg = "white")
+}
+finish_figure <- function(p, labeled = TRUE, label_col = NULL) {
+  p <- p + theme_no_axes + clean_umap_theme(legend_pos = "right", title = labeled) +
+    coord_fixed(clip = "off")
+  if (labeled && !is.null(label_col)) p <- add_halo_labels(
+    obj = srt, p = p, reduction = reduction_use, cluster_col = label_col, size = 3)
+  if (!labeled) p <- p + labs(title = NULL, subtitle = NULL, caption = NULL) +
+    theme(legend.position = "none")
+  add_umap_compass(p, anchor_frac = c(0.05, 0.05), hjust_x = -0.02)
+}
+export_pair <- function(p, stem, folder, label_col = NULL) {
+  for (labeled in c(TRUE, FALSE)) save_figure(
+    finish_figure(p, labeled, label_col),
+    paste0(stem, if (labeled) "_Labeled" else "_Unlabeled"), folder)
+}
+```
+
+## Read module and sample palettes once
+
+Raw stage aliases 0-1_days and 0_1_days are matched consistently. Sample IDs use
+exact lookup-table matches; missing labels/colors stop instead of being dropped.
+
+```{r palettes_and_metadata}
+module_key <- read.csv(params$module_key_file, stringsAsFactors = FALSE, check.names = FALSE)
+stopifnot(all(c("module", "specific_color") %in% names(module_key)))
+module_key$module <- trimws(module_key$module)
+stopifnot(!anyDuplicated(module_key$module), !anyNA(module_key$module),
+  setequal(module_cols, module_key$module))
+module_key <- module_key[match(module_cols, module_key$module), , drop = FALSE]
+module_colors <- c(setNames(trimws(module_key$specific_color), module_cols), Unassigned = "#BDBDBD")
+grDevices::col2rgb(module_colors)
+sample_key <- read_tsv(params$sample_color_file, show_col_types = FALSE,
+  col_types = cols(.default = col_character()))
+stage_key <- read_tsv(params$stage_color_file, show_col_types = FALSE,
+  col_types = cols(.default = col_character()))
+clean_from_key <- function(obj, key, raw_meta, raw_key, clean_col, normalize = identity) {
+  stopifnot(all(c(raw_key, clean_col, "HexCode") %in% names(key)),
+    !anyNA(key[[clean_col]]), all(nzchar(trimws(key[[clean_col]]))))
+  key_raw <- normalize(trimws(key[[raw_key]]))
+  if (anyNA(key_raw) || any(!nzchar(key_raw)) || anyDuplicated(key_raw))
+    stop("Missing/ambiguous raw IDs in ", clean_col, " lookup")
+  if (raw_meta %in% names(obj[[]])) {
+    raw <- normalize(trimws(as.character(obj[[]][[raw_meta]])))
+    mapped <- trimws(key[[clean_col]][match(raw, key_raw)])
+    if (anyNA(mapped)) stop("Unmatched ", raw_meta, ": ",
+      paste(unique(raw[is.na(mapped)]), collapse = ", "))
+    obj[[clean_col]] <- mapped
+  } else if (!clean_col %in% names(obj[[]])) stop("Missing ", raw_meta, " and ", clean_col)
+  palette <- distinct(data.frame(id = trimws(key[[clean_col]]), HexCode = trimws(key$HexCode)))
+  if (anyDuplicated(palette$id)) stop("Conflicting colors for ", clean_col)
+  values <- as.character(obj[[]][[clean_col]])
+  if (anyNA(values) || length(setdiff(values, palette$id))) stop("Missing colors for ", clean_col)
+  grDevices::col2rgb(palette$HexCode)
+  colors <- setNames(palette$HexCode, palette$id)
+  obj[[clean_col]] <- factor(values, levels = names(colors))
+  list(obj = obj, colors = colors)
+}
+mapped <- clean_from_key(srt, sample_key, params$sample_raw_col,
+  "RawSampleID", "CleanSampleID")
+srt <- mapped$obj
+sample_colors <- mapped$colors
+mapped <- clean_from_key(srt, stage_key, "Stage", "RawStageID", "CleanStageID",
+  normalize = function(x) gsub("-", "_", x, fixed = TRUE))
+srt <- mapped$obj
+stage_colors <- mapped$colors
+rm(mapped)
+write_csv(module_key, file.path(folders[["csv"]], "Module_Colors_Used.csv"))
+write_csv(sample_key, file.path(folders[["csv"]], "Sample_Colors_Used.csv"))
+write_csv(stage_key, file.path(folders[["csv"]], "Stage_Colors_Used.csv"))
+```
+
+## Module annotations and full score summaries
+
+Your WTA helper selects the module with the largest fraction of cells scoring
+at least cell_score_cutoff among modules with a fraction strictly greater than
+pct_cutoff. Ties follow module order. These are provisional module-based labels.
+The separate hybrid screen below is retained from your script: mean score >0.25
+and positive fraction >=0.20 for at least two modules. It does not change WTA.
+
+```{r annotate_and_summarize}
+module_out <- paste0("WTA_Module_", analysis_tag)
+raw_out <- paste0("WTA_Module_Raw_", analysis_tag)
+stopifnot(all(vapply(srt[[]][, module_cols, drop = FALSE], is.numeric, logical(1))),
+  all(is.finite(as.matrix(srt[[]][, module_cols, drop = FALSE]))))
+wta_result <- add_wta_annotation(obj = srt, cluster_col = cluster_col,
+  module_cols = module_cols, label_map = setNames(module_cols, module_cols),
+  level_order = c(module_cols, "Unassigned"), cell_score_cutoff = params$cell_score_cutoff,
+  pct_cutoff = params$pct_cutoff, out_col = module_out, out_raw_col = raw_out)
+srt <- wta_result$obj
+# No system-level annotation is calculated or exported.
+for (cc in grep("^WTA_System", names(srt[[]]), value = TRUE)) srt[[cc]] <- NULL
+meta <- srt[[]]
+cell_module_scores <- data.frame(cell = rownames(meta),
+  cluster = as.character(meta[[cluster_col]]), meta[, module_cols, drop = FALSE],
+  row.names = NULL, check.names = FALSE)
+module_ranked <- cell_module_scores %>%
+  pivot_longer(all_of(module_cols), names_to = "module", values_to = "score") %>%
+  group_by(cluster, module) %>%
+  summarise(n_cells = n(), mean_module_score = mean(score),
+    fraction_positive = mean(score >= params$cell_score_cutoff), .groups = "drop") %>%
+  group_by(cluster) %>%
+  arrange(desc(mean_module_score), match(module, module_cols), .by_group = TRUE) %>%
+  mutate(mean_rank = row_number(), percent_positive = 100 * fraction_positive,
+    PI_threshold_pass = mean_module_score > 0.25 & fraction_positive >= 0.20,
+    hybrid_candidate = sum(PI_threshold_pass) >= 2L) %>% ungroup()
+module_means <- module_ranked %>% select(cluster, module, mean_module_score) %>%
+  pivot_wider(names_from = module, values_from = mean_module_score)
+module_percentages <- module_ranked %>% select(cluster, module, percent_positive) %>%
+  pivot_wider(names_from = module, values_from = percent_positive)
+score_tables <- list(Cell_Module_Scores = cell_module_scores,
+  Ranked_Module_Signatures = module_ranked, Mean_Module_Scores_By_Cluster = module_means,
+  Percent_Module_Positive_By_Cluster = module_percentages,
+  WTA_Cluster_Summary = wta_result$summary_tbl, WTA_Module_Percentages = wta_result$pct_long,
+  Hybrid_Candidates = filter(module_ranked, hybrid_candidate))
+for (nm in names(score_tables)) write_csv(score_tables[[nm]],
+  file.path(folders[["csv"]], paste0(nm, ".csv")))
+write.xlsx(list(Cluster_Means = module_means, Percent_Positive = module_percentages,
+  Ranked_Signatures = module_ranked, WTA_Summary = wta_result$summary_tbl,
+  Hybrid_Candidates = filter(module_ranked, hybrid_candidate)),
+  file.path(folders[["excel"]], "Module_Analysis.xlsx"), overwrite = TRUE)
+checkpoint(score_tables, "module_summary_tables.rds")
+checkpoint(srt, "nomito_final_annotated.rds")
+```
+
+## Final categorical UMAPs: halo-labeled and unlabeled
+
+```{r categorical_umaps}
+umap_specs <- list(
+  Cluster = list(column = cluster_col, colors = NULL, halo = TRUE),
+  Module_Annotation = list(column = module_out, colors = module_colors, halo = TRUE),
+  Stage = list(column = "CleanStageID", colors = stage_colors, halo = FALSE),
+  Sample = list(column = "CleanSampleID", colors = sample_colors, halo = FALSE))
+for (nm in names(umap_specs)) {
+  spec <- umap_specs[[nm]]
+  p <- DimPlot_scCustom(seurat_object = srt, reduction = reduction_use,
+    group.by = spec$column, colors_use = spec$colors, label = FALSE,
+    aspect_ratio = 1, seed = params$seed) + labs(title = gsub("_", " ", nm))
+  export_pair(p, paste0("UMAP_", nm), folders[["umap"]],
+    label_col = if (spec$halo) spec$column else NULL)
+  if (nm %in% c("Cluster", "Module_Annotation")) print(finish_figure(p, TRUE, spec$column))
+}
+embedding <- Embeddings(srt, reduction_use)[, 1:2, drop = FALSE]
+write_csv(data.frame(cell = rownames(embedding), UMAP_1 = embedding[, 1], UMAP_2 = embedding[, 2],
+  cluster = as.character(meta[rownames(embedding), cluster_col]),
+  module_annotation = as.character(meta[rownames(embedding), module_out]), row.names = NULL),
+  file.path(folders[["csv"]], "UMAP_Coordinates_Clusters_Annotations.csv"))
+```
+
+## Module score FeaturePlots: no halo labels
+
+```{r module_featureplots}
+for (i in seq_along(module_cols)) {
+  m <- module_cols[i]
+  p <- make_module_plot(srt = srt, module = m, reduction = reduction_use,
+    na_cutoff = params$cell_score_cutoff)
+  if (is.null(p)) stop("Module helper returned NULL for ", m)
+  export_pair(p, paste0(sprintf("%03d_", i), safe_stem(m)),
+    folders[["modules"]], label_col = NULL)
+}
+```
+
+## Exclusive-module dotplot: scaled values at or above zero
+
+```{r exclusive_module_dotplot}
+exclusive_tbl <- read_csv(params$exclusive_module_file, show_col_types = FALSE)
+stopifnot("module" %in% names(exclusive_tbl))
+exclusive_modules <- unique(trimws(exclusive_tbl$module))
+exclusive_modules <- exclusive_modules[!is.na(exclusive_modules) & nzchar(exclusive_modules)]
+stopifnot(length(exclusive_modules) > 0L, all(exclusive_modules %in% module_cols))
+p_exclusive_dotplot <- make_module_dotplot(obj = srt, module_cols = exclusive_modules,
+  group.by = cluster_col, stage_label = NULL)
+stopifnot("avg.exp.scaled" %in% names(p_exclusive_dotplot$data))
+p_exclusive_dotplot$data <- p_exclusive_dotplot$data %>%
+  dplyr::filter(avg.exp.scaled >= 0)
+if (!nrow(p_exclusive_dotplot$data)) stop("No nonnegative scaled averages to plot")
+colour_max <- max(p_exclusive_dotplot$data$avg.exp.scaled, na.rm = TRUE)
+if (!is.finite(colour_max)) stop("Invalid scaled-average maximum")
+if (colour_max == 0) colour_max <- 1e-6
+p_exclusive_dotplot <- p_exclusive_dotplot +
+  ggplot2::coord_flip() + ggplot2::labs(x = NULL, y = NULL) +
+  ggplot2::scale_colour_gradientn(
+    colours = c("#FDE725", "#FCA636", "#CC4778", "#7E03A8", "#240085"),
+    limits = c(0, colour_max)) +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, hjust = 1, vjust = 0.5),
+    axis.text.y = ggplot2::element_text(angle = 0, hjust = 1))
+print(p_exclusive_dotplot)
+save_figure(p_exclusive_dotplot, "Exclusive_Module_DotPlot_ScaledAboveZero",
+  folders[["modules"]], width = 18, height = 8)
+write_csv(p_exclusive_dotplot$data, file.path(folders[["csv"]], "Exclusive_Module_DotPlot_Displayed_Data.csv"))
+```
+
+## Stage and sample composition within each cluster
+
+```{r proportions}
+for (group in c("CleanStageID", "CleanSampleID")) {
+  colors <- if (group == "CleanStageID") stage_colors else sample_colors
+  p <- plot_group_cluster_proportions(obj = srt, group_col = group,
+    cluster_col = cluster_col, group_colors = colors, group_order = names(colors),
+    title = NULL, out_file = NULL, width = 18, height = 8, dpi = params$dpi)
+  save_figure(p, paste0(group, "_Proportions_ByCluster"), folders[["proportions"]], 18, 8)
+  composition <- srt[[]] %>%
+    transmute(cluster = as.character(.data[[cluster_col]]), group = as.character(.data[[group]])) %>%
+    count(cluster, group, name = "n_cells") %>% group_by(cluster) %>%
+    mutate(percent_within_cluster = 100 * n_cells / sum(n_cells)) %>% ungroup()
+  write_csv(composition, file.path(folders[["csv"]], paste0(group, "_Composition_ByCluster.csv")))
+}
+```
+
+## Inclusive and exclusive DEGs on RNA
+
+Inclusive: only.pos TRUE, logfc.threshold 0.25, Seurat's default min.pct.
+Exclusive: only.pos TRUE, logfc.threshold 2, min.pct 0.1, then pct_ratio >=4.
+The helper processes real parsed gene annotations; an ID-only annotation table
+is not substituted. No additional adjusted-P threshold is added. Save each
+completed raw analysis immediately, before annotation joins or plotting.
+
+```{r degs, eval=params$deg_action != "skip"}
+ann_df <- read_csv(params$annotation_file, show_col_types = FALSE)
+stopifnot("gene" %in% names(ann_df))
+ann_df$gene <- gsub("-", "_", trimws(as.character(ann_df$gene)), fixed = TRUE)
+ann_df <- ann_df %>% filter(!is.na(gene), nzchar(gene)) %>% distinct()
+if (anyDuplicated(ann_df$gene)) stop("Resolve conflicting annotation rows for the same gene")
+annotation_fields <- c("Length", "Transspliced", "Pfam_annotation", "Hsap_homologs",
+  "Mmus_homologs", "Dmel_homologs", "Celegans_homologs", "Smed_homologs", "RNA")
+if (!any(annotation_fields %in% names(ann_df))) stop("Parsed annotation fields are missing")
+desired_order <- c("p_val", "avg_log2FC", "pct.1", "pct.2", "pct_diff", "pct_ratio",
+  "p_val_adj", "cluster", "gene", "Length", "Transspliced", "NoTransDecoderORF",
+  "Pfam_annotation", "Hsap_homologs", "Mmus_homologs", "Dmel_homologs",
+  "Celegans_homologs", "Smed_homologs", "RNA")
+long_col_order <- best_col_order <- desired_order
+# Key contains exact cell assignments; reuse cannot silently use another clustering.
+deg_key <- list(input_file = normalizePath(params$input_file),
+  input_size = unname(file.info(params$input_file)$size),
+  input_mtime = unname(file.info(params$input_file)$mtime),
+  cells = colnames(srt), clusters = as.character(Idents(srt)), cluster_col = cluster_col,
+  assay = "RNA", annotation_md5 = unname(tools::md5sum(params$annotation_file)),
+  helper_md5 = unname(tools::md5sum(params$helper_file)),
+  seurat_version = as.character(packageVersion("Seurat")))
+raw_results <- list()
+for (kind in c("Inclusive", "Exclusive")) {
+  raw_path <- file.path(params$data_dir, paste0(kind, "_DEGs_raw_checkpoint.rds"))
+  if (params$deg_action == "reuse") {
+    if (!file.exists(raw_path)) stop("Missing checkpoint: ", raw_path, ". Use deg_action: compute.")
+    saved <- readRDS(raw_path)
+    if (!identical(saved$key, deg_key)) stop("DEG checkpoint inputs/settings differ; recompute ", kind)
+    raw <- saved$markers
+  } else {
+    raw <- if (kind == "Inclusive") FindAllMarkers(srt, assay = "RNA", only.pos = TRUE,
+      logfc.threshold = 0.25, random.seed = params$seed) else
+      FindAllMarkers(srt, assay = "RNA", only.pos = TRUE,
+        logfc.threshold = 2, min.pct = 0.1, random.seed = params$seed)
+    checkpoint(list(key = deg_key, markers = raw), paste0(kind, "_DEGs_raw_checkpoint.rds"))
+  }
+  if (!nrow(raw)) stop("No ", kind, " markers returned; raw checkpoint saved for review")
+  stopifnot(all(c("gene", "cluster", "pct.1", "pct.2") %in% names(raw)))
+  processed <- process_deg_table(raw, ann_df)
+  if (nrow(processed) != nrow(raw)) stop("Annotation join duplicated/lost marker rows")
+  if (kind == "Exclusive") processed <- processed %>% filter(!is.na(pct_ratio), pct_ratio >= 4)
+  raw_results[[kind]] <- processed
+  checkpoint(processed, paste0(kind, "_DEGs.rds"))
+  write_csv(processed, file.path(folders[["csv"]], paste0(kind, "_DEGs.csv")))
+  write_deg_workbook_by_cluster(df = processed,
+    out_path = file.path(folders[["excel"]], paste0(kind, "_DEGs_ByCluster.xlsx")),
+    sheet_prefix = "Cluster")
+}
+all_degs <- bind_rows(raw_results, .id = "DEG_source")
+write_csv(all_degs, file.path(folders[["csv"]], "All_DEGs_With_Provenance.csv"))
+annotation_matches <- all_degs %>% mutate(annotation_matched = gene %in% ann_df$gene) %>%
+  group_by(DEG_source) %>% summarise(marker_rows = n(),
+    matched_rows = sum(annotation_matched), unmatched_rows = sum(!annotation_matched), .groups = "drop")
+write_csv(annotation_matches, file.path(folders[["csv"]], "DEG_Annotation_Join_Summary.csv"))
+write_csv(all_degs %>% filter(!gene %in% ann_df$gene) %>% distinct(DEG_source, gene),
+  file.path(folders[["csv"]], "DEG_Genes_Without_Annotation_Match.csv"))
+if (params$selected_deg_report) {
+  stopifnot(file.exists(params$selected_deg_file))
+  selected <- read_csv(params$selected_deg_file, show_col_types = FALSE)
+  make_selected_deg_report(selected_df = selected,
+    exclusive_df = raw_results$Exclusive, inclusive_df = raw_results$Inclusive,
+    out_xlsx = file.path(folders[["excel"]], "Selected_DEGs_Cluster_Report.xlsx"))
+}
+```
+
+## DEG FeaturePlots: unique union of inclusive and exclusive genes
+
+Each unique matching RNA feature is plotted once using your make_feature_plot
+helper. The labeled version optionally has cluster halo labels; the unlabeled
+version has no title, legend, or halo. Full gene/cluster expression summaries
+and an incremental plot log are exported. Failed plots are reported explicitly.
+
+```{r deg_featureplots, eval=params$deg_action != "skip" && params$export_deg_featureplots}
+available <- rownames(srt[["RNA"]])
+genes <- unique(as.character(all_degs$gene))
+genes <- genes[!is.na(genes) & nzchar(genes)]
+feature_map <- data.frame(input_gene = genes, stringsAsFactors = FALSE)
+feature_map$RNA_feature <- vapply(genes, function(g) {
+  if (g %in% available) return(g)
+  alt <- gsub("_", "-", g, fixed = TRUE)
+  if (alt %in% available) alt else NA_character_
+}, character(1))
+write_csv(feature_map, file.path(folders[["csv"]], "DEG_Feature_ID_Mapping.csv"))
+matched <- feature_map %>% filter(!is.na(RNA_feature)) %>% distinct(RNA_feature, .keep_all = TRUE)
+matched$plot_stem <- sprintf("%05d_%s", seq_len(nrow(matched)), safe_stem(matched$input_gene))
+write_csv(matched, file.path(folders[["csv"]], "DEG_Plot_Index.csv"))
+plot_log <- list()
+expression_summaries <- list()
+for (i in seq_len(nrow(matched))) {
+  feature <- matched$RNA_feature[i]
+  message("DEG FeaturePlot ", i, "/", nrow(matched), ": ", feature)
+  status <- tryCatch({
+    p <- make_feature_plot(srt = srt, gene_dash = feature,
+      gene_title = matched$input_gene[i], reduction = reduction_use)
+    if (is.null(p)) stop("Feature helper returned NULL")
+    export_pair(p, matched$plot_stem[i], folders[["genes"]],
+      label_col = if (params$gene_halo_labels) cluster_col else NULL)
+    expr <- LayerData(srt, assay = "RNA", layer = "data", features = feature)
+    stopifnot(all(colnames(srt) %in% colnames(expr)))
+    values <- setNames(as.numeric(expr[1, ]), colnames(expr))
+    expression_summaries[[length(expression_summaries) + 1L]] <- data.frame(
+      cluster = as.character(Idents(srt)), RNA_data_value = unname(values[colnames(srt)])) %>%
+      group_by(cluster) %>% summarise(n_cells = n(),
+        mean_RNA_data_value = mean(RNA_data_value),
+        percent_RNA_positive = 100 * mean(RNA_data_value > 0), .groups = "drop") %>%
+      mutate(input_gene = matched$input_gene[i], RNA_feature = feature, .before = 1)
+    "saved"
+  }, error = function(e) conditionMessage(e))
+  plot_log[[i]] <- data.frame(input_gene = matched$input_gene[i], RNA_feature = feature,
+    status = if (identical(status, "saved")) "saved" else "error",
+    detail = if (identical(status, "saved")) "" else status)
+  write_csv(bind_rows(plot_log), file.path(folders[["csv"]], "DEG_FeaturePlot_Log.csv"))
+}
+if (length(expression_summaries)) write_csv(bind_rows(expression_summaries),
+  file.path(folders[["csv"]], "DEG_RNA_Data_Summary_By_Cluster.csv"))
+if (anyNA(feature_map$RNA_feature)) warning("Some DEG genes were absent from RNA; see DEG_Feature_ID_Mapping.csv")
+if (length(plot_log) && any(bind_rows(plot_log)$status == "error"))
+  warning("Some DEG plots failed; inspect DEG_FeaturePlot_Log.csv")
+```
+
+## Settings and output locations
+
+```{r completion}
+checkpoint(list(params = params, cluster_col = cluster_col, analysis_tag = analysis_tag,
+  reduction = reduction_use, module_cols = module_cols,
+  module_annotation_col = module_out,
+  helper_md5 = unname(tools::md5sum(params$helper_file))), "final_figure_settings.rds")
+capture.output(sessionInfo(), file = file.path(params$data_dir, "sessionInfo_figures.txt"))
+cat("Objects/checkpoints:", params$data_dir, "\nPlots/CSVs/workbooks:", final_dir, "\n")
+```

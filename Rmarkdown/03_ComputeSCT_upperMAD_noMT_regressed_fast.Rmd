@@ -1,0 +1,397 @@
+---
+title: "03_ComputeSCT — upper-MAD QC, mitochondrial features excluded"
+author: "Francisco Pereira Lobo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: hide
+    fig_caption: true
+params:
+  project_root: "/data/hogese/Mlig_scRNASeq_atlas_repro_test"
+  filtered_list_file: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/02_QC_beta_lower2_upper3_logMAD/objs/srt_obj_filtered_beta_lower_upperMAD.rds"
+  sample_id_col: "sample_id"
+  save_intermediate_files: true
+  out_dir: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/03_ComputeSCT_beta_upperMAD_noMT_regressed_fast"
+  rna_block_size: 20000
+  sct_workers: 2
+  future_globals_max_gib: 32
+  checkpoint_compress: false
+  seed: 42
+---
+
+## Description
+
+Load the merged beta-plus-lower/upper-MAD QC object, split by library, exclude the 13
+specified mitochondrial features from RNA, then compute fresh RNA normalization,
+RNA scaling, and per-sample SCT. No additional cells are filtered and no
+integration or clustering is performed. Existing Seurat objects are subset;
+they are not rebuilt. The input RDS is never modified.
+
+The original `percent.mito` and other cell metadata are retained. Here,
+`percent.mito` always describes the original counts before mitochondrial-feature
+exclusion. It is intentionally used for regression in both RNA scaling and SCT.
+Regression reduces associated variation in scaled expression/residuals; it does
+not identify genes associated with high mitochondrial percentage. RNA
+log-normalized expression is retained separately from scaled expression.
+
+Current RNA totals are recalculated after feature exclusion; original totals
+are retained in `nCount_RNA_before_mito_removal` and
+`nFeature_RNA_before_mito_removal`. Mitochondrial expression remains in the
+unchanged input RDS for later analysis.
+
+Every knit recomputes outputs; no saved outputs are used as caches. Repeated
+knits replace files in this new output directory. Downstream reports must use
+this directory's `sct_list.rds` and recompute their integration and embeddings.
+
+## Performance settings
+
+This file uses larger RNA scaling blocks (20,000 genes), releases redundant
+merged objects before SCT, and processes up to two libraries concurrently.
+Worker count is capped at the CPU availability reported by `parallelly` and
+at the number of libraries. Each worker uses sequential futures internally.
+Run inside your allocated Biowulf compute session, not on a login node.
+
+R cannot request or enlarge the scheduler's memory allocation. Ensure the
+allocation can hold the dense RNA scale matrix, all retained SCT residuals,
+worker copies and temporary matrices. More workers can increase peak RAM
+substantially; adjust `sct_workers` only within your allocation. No universal
+fastest block size or worker count is guaranteed. `future_globals_max_gib`
+is an export-size guard, not an allocation of RAM.
+
+Checkpoints use uncompressed RDS by default to avoid compression CPU time;
+they preserve values exactly but require more disk space and can be slower
+on storage-limited systems. Set `checkpoint_compress: true` to compress them.
+All modeled SCT residuals are requested (`return.only.var.genes = FALSE`,
+`conserve.memory = FALSE`); no extra cell or gene downsampling is introduced.
+SCT's standard model-fitting subsampling remains unchanged.
+
+## Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = TRUE, warning = TRUE,
+  fig.align = "center", fig.width = 8, fig.height = 4, dpi = 150
+)
+set.seed(params$seed)
+```
+
+```{r libraries}
+library(Seurat)
+library(sctransform)
+library(glmGamPoi)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(future)
+library(future.apply)
+library(parallelly)
+future::plan(future::sequential)
+```
+
+## Helpers and settings
+
+```{r helpers}
+# Direct Seurat calls avoid dependence on custom split/SCT wrappers.
+stopifnot(
+  params$rna_block_size >= 1,
+  params$sct_workers >= 1,
+  params$sct_workers == as.integer(params$sct_workers),
+  is.finite(params$future_globals_max_gib),
+  params$future_globals_max_gib > 0
+)
+options(future.globals.maxSize = params$future_globals_max_gib * 1024^3)
+dir.create(params$out_dir, recursive = TRUE, showWarnings = FALSE)
+
+save_checkpoint <- function(object, path) {
+  temporary <- tempfile("saving_", tmpdir = dirname(path), fileext = ".rds")
+  on.exit(unlink(temporary), add = TRUE)
+  saveRDS(object, temporary, compress = params$checkpoint_compress)
+  if (!file.rename(temporary, path)) stop("Could not finalize: ", path)
+  invisible(path)
+}
+
+mito_genes <- c(
+  "Mlig999001.1", "Mlig999002.1", "Mlig999012.1", "Mlig999013.1",
+  "Mlig999014.1", "Mlig999015.1", "Mlig999016.1", "Mlig999020.1",
+  "Mlig999023.1", "Mlig999025.1", "Mlig999027.1", "Mlig999031.1",
+  "Mlig999036.1"
+)
+str(params)
+```
+
+## Load beta-filtered objects and exclude mitochondrial features
+
+```{r load_beta_input}
+stopifnot(file.exists(params$filtered_list_file))
+qc_filtered <- readRDS(params$filtered_list_file)
+
+stopifnot(
+  inherits(qc_filtered, "Seurat"),
+  "beta_library" %in% colnames(qc_filtered@meta.data),
+  !anyNA(qc_filtered$beta_library)
+)
+
+# Recover the individual libraries from the merged QC output
+beta_list <- Seurat::SplitObject(
+  qc_filtered,
+  split.by = "beta_library"
+)
+
+rm(qc_filtered)
+gc()
+stopifnot(
+  is.list(beta_list), length(beta_list) > 0L,
+  !is.null(names(beta_list)), !anyNA(names(beta_list)),
+  all(nzchar(names(beta_list))), !anyDuplicated(names(beta_list))
+)
+sample_ids <- character(length(beta_list))
+removal_rows <- vector("list", length(beta_list))
+
+for (i in seq_along(beta_list)) {
+  sid <- names(beta_list)[i]
+  obj <- beta_list[[i]]
+  stopifnot(inherits(obj, "Seurat"), "RNA" %in% Assays(obj))
+  required <- c(params$sample_id_col, "nCount_RNA", "nFeature_RNA", "percent.mito")
+  missing <- setdiff(required, names(obj[[]]))
+  if (length(missing)) stop(sid, ": missing metadata: ", paste(missing, collapse = ", "))
+  if (!is.numeric(obj$percent.mito) || any(!is.finite(obj$percent.mito))) {
+    stop(sid, ": invalid percent.mito values")
+  }
+  ids <- unique(as.character(obj[[]][[params$sample_id_col]]))
+  if (length(ids) != 1L || anyNA(ids) || !nzchar(ids)) {
+    stop(sid, ": expected one nonmissing sample ID")
+  }
+  sample_ids[i] <- ids
+  DefaultAssay(obj) <- "RNA"
+  if ("SCT" %in% Assays(obj)) obj[["SCT"]] <- NULL
+  original_cells <- colnames(obj)
+  original_percent_mito <- obj$percent.mito
+  obj$source_library <- sid
+  if (!"original_barcode" %in% names(obj[[]]) || anyNA(obj$original_barcode)) {
+    stop(sid, ": original_barcode missing from QC output")
+  }
+  obj$source_barcode <- as.character(obj$original_barcode)
+  obj$nCount_RNA_before_mito_removal <- obj$nCount_RNA
+  obj$nFeature_RNA_before_mito_removal <- obj$nFeature_RNA
+
+  if (inherits(obj[["RNA"]], "Assay5")) obj <- JoinLayers(obj, assay = "RNA")
+  removed <- intersect(mito_genes, rownames(obj[["RNA"]]))
+  keep_genes <- setdiff(rownames(obj[["RNA"]]), mito_genes)
+  obj[["RNA"]] <- subset(obj[["RNA"]], features = keep_genes)
+  retained_counts <- GetAssayData(obj, assay = "RNA", layer = "counts")
+  stopifnot(identical(colnames(retained_counts), colnames(obj)))
+  totals <- Matrix::colSums(retained_counts)
+  if (any(totals == 0)) stop(sid, ": zero-count cells after mitochondrial exclusion")
+  obj$nCount_RNA <- totals[colnames(obj)]
+  obj$nFeature_RNA <- Matrix::colSums(retained_counts > 0)[colnames(obj)]
+  stopifnot(
+    identical(colnames(obj), original_cells),
+    identical(obj$percent.mito, original_percent_mito),
+    !any(mito_genes %in% rownames(obj[["RNA"]]))
+  )
+  removal_rows[[i]] <- data.frame(
+    library = sid, sample_id = ids, n_cells = ncol(obj),
+    n_mito_removed = length(removed), n_features_remaining = nrow(obj[["RNA"]]),
+    removed_genes = paste(removed, collapse = ";"),
+    absent_mito_genes = paste(setdiff(mito_genes, removed), collapse = ";")
+  )
+  beta_list[[i]] <- obj
+}
+# SCT splitting below explicitly uses source_library, independently of sample_id.
+mito_removal_summary <- bind_rows(removal_rows)
+kable(mito_removal_summary, caption = "Mitochondrial feature exclusion by library")
+write.csv(mito_removal_summary,
+          file.path(params$out_dir, "mitochondrial_gene_removal_summary.csv"),
+          row.names = FALSE)
+expected_cells <- sum(vapply(beta_list, ncol, numeric(1)))
+if (length(beta_list) == 1L) {
+  input_srt <- beta_list[[1]]
+} else {
+  input_srt <- merge(
+    x = beta_list[[1]], y = beta_list[-1],
+    merge.data = FALSE, merge.dr = FALSE, project = "BetaOnly_NoMT_Regressed"
+  )
+}
+DefaultAssay(input_srt) <- "RNA"
+input_cells <- colnames(input_srt)
+stopifnot(ncol(input_srt) == expected_cells,
+          !any(mito_genes %in% rownames(input_srt[["RNA"]])))
+rm(beta_list, obj, retained_counts)
+gc()
+```
+
+## Fresh RNA normalization and scaling
+
+```{r normalize_scale_RNA}
+srt_obj <- input_srt
+if (inherits(srt_obj[["RNA"]], "Assay5")) {
+  srt_obj <- JoinLayers(srt_obj, assay = "RNA")
+}
+srt_obj <- NormalizeData(
+  srt_obj, assay = "RNA", normalization.method = "LogNormalize", scale.factor = 10000
+)
+srt_obj <- ScaleData(
+  srt_obj, assay = "RNA", features = rownames(srt_obj[["RNA"]]),
+  block.size = params$rna_block_size, vars.to.regress = "percent.mito"
+)
+stopifnot(identical(colnames(srt_obj), input_cells))
+scaled_rds_file <- file.path(params$out_dir, "srt_obj_scaled.rds")
+if (isTRUE(params$save_intermediate_files)) save_checkpoint(srt_obj, scaled_rds_file)
+rm(input_srt)
+gc()
+```
+
+## Split by sample and compute fresh SCT
+
+SCT is run directly using Seurat, separately for each original library.
+The effective regression settings are printed and saved.
+
+```{r split_samples}
+sample_list <- Seurat::SplitObject(srt_obj, split.by = "source_library")
+stopifnot(all(vapply(sample_list, function(obj) {
+  length(unique(as.character(obj$source_library))) == 1L
+}, logical(1))))
+# The scaled merged object is already checkpointed; remove its extra reference.
+rm(srt_obj)
+gc()
+stopifnot(sum(vapply(sample_list, ncol, numeric(1))) == expected_cells)
+kable(data.frame(
+  sample_id = names(sample_list),
+  n_features = vapply(sample_list, function(x) nrow(x[["RNA"]]), numeric(1)),
+  n_cells = vapply(sample_list, ncol, numeric(1))
+), caption = "Per-sample inputs to SCT")
+```
+
+```{r fresh_SCT}
+run_library_SCT <- function(obj, seed) {
+  future::plan(future::sequential)
+  # Avoid multiplying BLAS threads across independent library workers.
+  if (requireNamespace("RhpcBLASctl", quietly = TRUE)) {
+    RhpcBLASctl::blas_set_num_threads(1L)
+    RhpcBLASctl::omp_set_num_threads(1L)
+  }
+  Seurat::SCTransform(
+    object = obj, assay = "RNA", new.assay.name = "SCT",
+    vst.flavor = "v2", variable.features.n = 10000,
+    method = "glmGamPoi", vars.to.regress = "percent.mito",
+    return.only.var.genes = FALSE, conserve.memory = FALSE,
+    seed.use = seed, verbose = TRUE
+  )
+}
+
+available_cpus <- as.integer(parallelly::availableCores())
+sct_worker_count <- min(as.integer(params$sct_workers),
+                        available_cpus, length(sample_list))
+cat("SCT workers:", sct_worker_count, "of", available_cpus, "available CPUs\n")
+
+run_SCT_list <- function(objects) {
+  on.exit(future::plan(future::sequential), add = TRUE)
+  if (sct_worker_count > 1L) {
+    future::plan(future::multisession, workers = sct_worker_count)
+    future.apply::future_lapply(
+      objects, run_library_SCT, seed = params$seed,
+      future.seed = params$seed, future.packages = c("Seurat", "glmGamPoi"),
+      future.scheduling = Inf
+    )
+  } else {
+    lapply(objects, run_library_SCT, seed = params$seed)
+  }
+}
+sample_list <- run_SCT_list(sample_list)
+stopifnot(
+  sum(vapply(sample_list, ncol, numeric(1))) == expected_cells,
+  setequal(unlist(lapply(sample_list, colnames), use.names = FALSE), input_cells),
+  all(vapply(sample_list, function(obj) {
+    "SCT" %in% Assays(obj) &&
+      !any(mito_genes %in% rownames(obj[["RNA"]])) &&
+      !any(mito_genes %in% rownames(obj[["SCT"]]))
+  }, logical(1)))
+)
+sct_list_file <- file.path(params$out_dir, "sct_list.rds")
+if (isTRUE(params$save_intermediate_files)) save_checkpoint(sample_list, sct_list_file)
+
+sct_command_settings <- lapply(sample_list, function(obj) {
+  commands <- obj@commands
+  keys <- grep("SCTransform", names(commands), value = TRUE)
+  if (!length(keys)) return("No SCTransform command record available; inspect helper implementation")
+  setNames(lapply(keys, function(key) {
+    commands[[key]]@params[c("vars.to.regress", "vst.flavor", "variable.features.n")]
+  }), keys)
+})
+print(sct_command_settings)
+```
+
+## Merge RNA and SCT outputs (no integration)
+
+```{r merge_SCT}
+if (length(sample_list) == 1L) {
+  srt_obj <- sample_list[[1]]
+} else {
+  srt_obj <- merge(
+    x = sample_list[[1]], y = sample_list[-1],
+    merge.data = TRUE, merge.dr = FALSE, project = "SCTransform_NoMT_Regressed"
+  )
+}
+DefaultAssay(srt_obj) <- "SCT"
+stopifnot(ncol(srt_obj) == expected_cells,
+          setequal(colnames(srt_obj), input_cells))
+merged_sct_file <- file.path(params$out_dir, "srt_obj_norm_scaled_RNA_plus_SCT.rds")
+if (isTRUE(params$save_intermediate_files)) save_checkpoint(srt_obj, merged_sct_file)
+gc()
+```
+
+## Diagnostics
+
+```{r output_summary}
+kable(data.frame(
+  sample_id = names(sample_list),
+  n_cells = vapply(sample_list, ncol, numeric(1)),
+  n_SCT_features = vapply(sample_list, function(x) nrow(x[["SCT"]]), numeric(1))
+), caption = "Fresh SCT outputs")
+```
+
+```{r SCT_violins, fig.width=12, fig.height=4.2}
+VlnPlot(srt_obj, features = c("nCount_SCT", "nFeature_SCT"), ncol = 2, pt.size = 0)
+```
+
+```{r variable_features, fig.width=10, fig.height=4.5}
+example_sample <- sample_list[[1]]
+DefaultAssay(example_sample) <- "SCT"
+VariableFeaturePlot(example_sample) +
+  ggtitle(paste("Variable features:", names(sample_list)[1]))
+```
+
+## Output files and settings
+
+```{r output_files}
+kable(data.frame(
+  object = c("Scaled RNA object", "Per-sample SCT list", "Merged RNA + SCT object"),
+  file = c(scaled_rds_file, sct_list_file, merged_sct_file),
+  exists = file.exists(c(scaled_rds_file, sct_list_file, merged_sct_file))
+), caption = "Outputs from this run")
+
+save_checkpoint(list(
+  params = params, n_input_cells = expected_cells,
+  excluded_mito_genes = mito_genes, removal_summary = mito_removal_summary,
+  percent_mito_definition = "Original QC percentage before mitochondrial feature exclusion",
+  RNA_args = list(normalization.method = "LogNormalize", scale.factor = 10000,
+                  block.size = params$rna_block_size, vars.to.regress = "percent.mito"),
+  SCT_args = list(vst.flavor = "v2", variable.features.n = 10000,
+                         method = "glmGamPoi", vars.to.regress = "percent.mito",
+                         return.only.var.genes = FALSE, conserve.memory = FALSE),
+  sct_workers_used = sct_worker_count,
+  recorded_SCT_settings = sct_command_settings
+), file.path(params$out_dir, "run_settings.rds"))
+cat("Output directory:\n", params$out_dir, "\n")
+```
+
+## Session info
+
+```{r session_info}
+sessionInfo()
+capture.output(sessionInfo(), file = file.path(params$out_dir, "sessionInfo.txt"))
+```

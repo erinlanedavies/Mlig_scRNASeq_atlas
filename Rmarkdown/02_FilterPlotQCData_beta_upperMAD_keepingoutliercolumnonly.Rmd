@@ -1,0 +1,807 @@
+---
+title: "02_FilterPlotQCData — beta plus lower and upper MAD QC"
+author: "Samantha Hoges and Francisco Pereira Lobo"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: "hide"
+    fig_caption: true
+params:
+  project_root: "/data/hogese/Mlig_scRNASeq_atlas_repro_test"
+  seurat_obj: "/data/Mlig_scRNA_Seq/merged_all_ogqc.rds"
+  beta_results: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/Mito_Beta/beta_mixture_results_by_library.rds"
+  beta_required_probability: 0.80
+  counts_features_nmads: 2
+  upper_counts_features_nmads: 3
+  sample_id_col: "sample_id"
+  save_filtered_object: TRUE
+  save_qc_figures: TRUE
+  out_dir: "/data/Mlig_scRNA_Seq/Sam_Mito_Analyses/02_QC_beta_lower2_upper3_logMAD"
+  seed: 42
+---
+
+# Description
+
+Filter and visualize QC metrics.
+
+This report preserves the existing per-library lower thresholds (median minus
+2 MADs on the original count scale) and mitochondrial beta posterior criterion.
+It adds upper thresholds calculated per library as median plus 3 MADs on
+log1p(UMIs) and log1p(detected genes), using positive finite measurements from
+the original input population. The upper MAD multiplier is configurable.
+A cell fails the upper screen if EITHER metric exceeds its threshold.
+These are high-count outliers / putative multiplets, not confirmed doublets.
+No DoubletFinder or other doublet caller is run.
+
+Use original full-gene RNA QC metrics before mitochondrial feature removal.
+The input RDS and beta model files are unchanged; no beta models are refitted.
+The input must match the beta fits exactly, as checked below. Review the saved
+per-library thresholds, log-scale diagnostic plots, and incremental retention
+before accepting exclusions. Genuine high-RNA populations can also be flagged.
+Every knit recalculates QC and replaces outputs in this separate directory.
+
+---
+
+# Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 5,
+  dpi = 300
+)
+
+set.seed(params$seed)
+```
+
+---
+
+# Libraries
+
+```{r load_libraries, echo=TRUE}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(patchwork)
+library(scales)
+```
+
+---
+
+# Parameters
+
+```{r params, echo=TRUE}
+str(params)
+```
+
+---
+
+# Load helper functions
+
+```{r load_helper, echo=TRUE}
+source(file.path(params$project_root, "R", "report_utils", "qc_plot_helpers.R"))
+```
+
+---
+
+# Prepare output directory
+
+```{r create_dir_structure, echo=TRUE}
+dir.create(params$out_dir, recursive = TRUE, showWarnings = FALSE)
+qc_fig_dir <- file.path(params$out_dir, "qc_figures")
+dir.create(qc_fig_dir, recursive = TRUE, showWarnings = FALSE)
+obj_dir <- file.path(params$out_dir, "objs")
+dir.create(obj_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+---
+
+# Load Seurat object
+
+```{r load_seurat, echo=TRUE}
+srt <- readRDS(params$seurat_obj)
+
+cat("Assays:\n")
+print(Assays(srt))
+
+cat("\nDimensions:\n")
+print(dim(srt))
+```
+
+---
+
+# QC before filtering
+
+## Violin plots
+
+```{r violin_plot_before_filtering, echo=TRUE}
+qc_violin_before_nCount_RNA <- make_qc_violin_plot(
+  srt,
+  c("nCount_RNA")
+)
+
+qc_violin_before_nFeature_RNA <- make_qc_violin_plot(
+  srt,
+  c("nFeature_RNA")
+)
+
+qc_violin_before_percent_mito <- make_qc_violin_plot(
+  srt,
+  c("percent.mito")
+)
+
+qc_violin_before_nCount_RNA
+qc_violin_before_nFeature_RNA
+qc_violin_before_percent_mito
+
+```
+
+## Scatter plots
+
+```{r scatter_plot_before_filtering, echo=TRUE}
+scatter1 <- make_feature_scatter(
+  srt,
+  "nCount_RNA",
+  "percent.mito",
+  "Before filtering: counts vs mito"
+)
+
+scatter2 <- make_feature_scatter(
+  srt,
+  "nCount_RNA",
+  "nFeature_RNA",
+  "Before filtering: counts vs features"
+)
+
+scatter1
+scatter2
+```
+
+---
+
+# Apply filtering
+
+```{r filtering, echo=TRUE}
+cells_before <- ncol(srt)
+
+# Validate parameters.
+stopifnot(
+  length(params$counts_features_nmads) == 1L,
+  is.finite(params$counts_features_nmads),
+  params$counts_features_nmads > 0,
+  length(params$upper_counts_features_nmads) == 1L,
+  is.finite(params$upper_counts_features_nmads),
+  params$upper_counts_features_nmads > 0,
+  length(params$beta_required_probability) == 1L,
+  is.finite(params$beta_required_probability),
+  params$beta_required_probability > 0,
+  params$beta_required_probability <= 1
+)
+
+# Load the original per-library beta fits.
+beta_results <- readRDS(params$beta_results)
+
+if (!is.list(beta_results) || !length(beta_results)) {
+  stop("beta_results must contain a nonempty list of fitted results.")
+}
+
+# Build the beta cell table using original identifiers.
+beta_cells <- bind_rows(lapply(beta_results, function(result) {
+  if (is.null(result)) {
+    stop("A beta fit is missing or failed.")
+  }
+
+  sid <- as.character(result$summary$source_library)
+  gain <- result$summary$BIC_gain_two_vs_one
+
+  if (length(sid) != 1L || is.na(sid) || !nzchar(sid)) {
+    stop("A beta fit has no valid source_library.")
+  }
+
+  if (length(gain) != 1L || !is.finite(gain)) {
+    stop("Missing BIC diagnostic for library: ", sid)
+  }
+
+  required <- c(
+    "library", "barcode",
+    "nCount_RNA", "nFeature_RNA", "percent.mito",
+    "P_lower_mito", "P_higher_mito"
+  )
+
+  if (!all(required %in% names(result$cells))) {
+    stop("Incomplete beta cell table for library: ", sid)
+  }
+
+  d <- result$cells
+
+  if (!nrow(d) ||
+      anyNA(d$library) ||
+      any(as.character(d$library) != sid) ||
+      anyNA(d$barcode) ||
+      any(!nzchar(as.character(d$barcode))) ||
+      anyDuplicated(d$barcode)) {
+    stop("Invalid library/barcode identifiers for: ", sid)
+  }
+
+  # Matches merge(..., add.cell.ids = samples).
+  data.frame(
+    cell_id = paste(sid, as.character(d$barcode), sep = "_"),
+    beta_library = sid,
+    original_barcode = as.character(d$barcode),
+    beta_nCount_RNA = d$nCount_RNA,
+    beta_nFeature_RNA = d$nFeature_RNA,
+    beta_percent_mito = d$percent.mito,
+    P_lower_mito = d$P_lower_mito,
+    P_higher_mito = d$P_higher_mito,
+    BIC_gain_two_vs_one = gain,
+    stringsAsFactors = FALSE
+  )
+}))
+
+if (anyDuplicated(beta_cells$cell_id)) {
+  stop("Duplicated merged cell IDs in beta results.")
+}
+
+# Require an exact match to the original, unfiltered merged object.
+missing_beta <- setdiff(colnames(srt), beta_cells$cell_id)
+extra_beta <- setdiff(beta_cells$cell_id, colnames(srt))
+
+if (length(missing_beta) || length(extra_beta)) {
+  stop(
+    "Merged object and beta results contain different cell IDs. ",
+    "Missing beta records: ", length(missing_beta),
+    "; extra beta records: ", length(extra_beta),
+    ". Check source-library names, original barcodes, and input versions."
+  )
+}
+
+# Align beta rows to the merged object's cell order.
+beta_cells <- beta_cells[
+  match(colnames(srt), beta_cells$cell_id),
+  ,
+  drop = FALSE
+]
+
+md <- srt[[]]
+md <- md[colnames(srt), , drop = FALSE]
+
+required_metrics <- c("nCount_RNA", "nFeature_RNA", "percent.mito")
+missing_metrics <- setdiff(required_metrics, names(md))
+
+if (length(missing_metrics)) {
+  stop("Missing Seurat QC metrics: ", paste(missing_metrics, collapse = ", "))
+}
+
+# Map Seurat metadata names to the corresponding beta-input columns.
+metric_columns <- c(
+  nCount_RNA = "beta_nCount_RNA",
+  nFeature_RNA = "beta_nFeature_RNA",
+  percent.mito = "beta_percent_mito"
+)
+
+for (metric in names(metric_columns)) {
+  beta_column <- metric_columns[[metric]]
+
+  if (!metric %in% names(md)) {
+    stop("Missing merged metadata column: ", metric)
+  }
+
+  if (!beta_column %in% names(beta_cells)) {
+    stop("Missing beta input column: ", beta_column)
+  }
+
+  comparison <- all.equal(
+    as.numeric(md[[metric]]),
+    as.numeric(beta_cells[[beta_column]]),
+    tolerance = 1e-8,
+    check.attributes = FALSE
+  )
+
+  if (!isTRUE(comparison)) {
+    stop(
+      "Beta input and merged metadata differ for: ",
+      metric,
+      ". ",
+      paste(comparison, collapse = "; ")
+    )
+  }
+}
+
+cat("All QC measurements match the beta-model inputs.\n")
+
+# Preserve the model's safeguard against unsupported two-component filtering.
+unsupported <- unique(
+  beta_cells$beta_library[beta_cells$BIC_gain_two_vs_one <= 0]
+)
+
+if (length(unsupported)) {
+  stop(
+    "BIC does not favor two beta components for: ",
+    paste(unsupported, collapse = ", "),
+    ". Review these libraries before applying the posterior filter."
+  )
+}
+
+for (metric in c("P_lower_mito", "P_higher_mito")) {
+  p <- beta_cells[[metric]]
+  if (any(is.finite(p) & (p < 0 | p > 1))) {
+    stop("Invalid probabilities in: ", metric)
+  }
+}
+
+# One row per original cell, in Seurat column order.
+qc_decisions <- data.frame(
+  cell_id = colnames(srt),
+  beta_library = beta_cells$beta_library,
+  original_barcode = beta_cells$original_barcode,
+  nCount_RNA = md$nCount_RNA,
+  nFeature_RNA = md$nFeature_RNA,
+  percent.mito = md$percent.mito,
+  P_lower_mito = beta_cells$P_lower_mito,
+  P_higher_mito = beta_cells$P_higher_mito,
+  stringsAsFactors = FALSE
+)
+
+# Estimate count/feature thresholds from the original population per library.
+# stats::mad uses the normal-consistency scaling constant, specified here.
+qc_thresholds <- qc_decisions %>%
+  group_by(beta_library) %>%
+  summarise(
+    n_valid_counts = sum(is.finite(nCount_RNA) & nCount_RNA > 0),
+    n_valid_features = sum(is.finite(nFeature_RNA) & nFeature_RNA > 0),
+    median_counts = median(
+      nCount_RNA[is.finite(nCount_RNA) & nCount_RNA > 0]
+    ),
+    mad_counts = mad(
+      nCount_RNA[is.finite(nCount_RNA) & nCount_RNA > 0],
+      constant = 1.4826
+    ),
+    median_features = median(
+      nFeature_RNA[is.finite(nFeature_RNA) & nFeature_RNA > 0]
+    ),
+    mad_features = mad(
+      nFeature_RNA[is.finite(nFeature_RNA) & nFeature_RNA > 0],
+      constant = 1.4826
+    ),
+    .groups = "drop"
+  )
+
+bad_thresholds <- with(
+  qc_thresholds,
+  n_valid_counts < 3 |
+    n_valid_features < 3 |
+    !is.finite(mad_counts) | mad_counts <= 0 |
+    !is.finite(mad_features) | mad_features <= 0
+)
+
+if (any(bad_thresholds)) {
+  stop(
+    "Insufficient observations or zero/invalid MAD for: ",
+    paste(qc_thresholds$beta_library[bad_thresholds], collapse = ", ")
+  )
+}
+
+qc_thresholds <- qc_thresholds %>%
+  mutate(
+    lower_nCount_RNA =
+      median_counts - params$counts_features_nmads * mad_counts,
+    lower_nFeature_RNA =
+      median_features - params$counts_features_nmads * mad_features
+  )
+
+qc_decisions <- qc_decisions %>%
+  left_join(qc_thresholds, by = "beta_library") %>%
+  mutate(
+    # Invalid/nonpositive count metrics also fail QC.
+    low_nCount_RNA =
+      !is.finite(nCount_RNA) |
+      nCount_RNA <= 0 |
+      nCount_RNA < lower_nCount_RNA,
+
+    low_nFeature_RNA =
+      !is.finite(nFeature_RNA) |
+      nFeature_RNA <= 0 |
+      nFeature_RNA < lower_nFeature_RNA,
+
+    beta_unclassified = !is.finite(P_lower_mito),
+
+    pass_low_mito_beta =
+      !beta_unclassified &
+      P_lower_mito >= params$beta_required_probability,
+
+    # All three conditions must pass.
+    keep_combined_qc =
+      !low_nCount_RNA &
+      !low_nFeature_RNA &
+      pass_low_mito_beta
+  )
+
+# Upper-tail thresholds use original positive full-RNA QC metrics per library.
+upper_thresholds <- qc_decisions %>%
+  group_by(beta_library) %>%
+  summarise(
+    median_log_counts = median(log1p(nCount_RNA[is.finite(nCount_RNA) & nCount_RNA > 0])),
+    mad_log_counts = mad(log1p(nCount_RNA[is.finite(nCount_RNA) & nCount_RNA > 0]), constant = 1.4826),
+    median_log_features = median(log1p(nFeature_RNA[is.finite(nFeature_RNA) & nFeature_RNA > 0])),
+    mad_log_features = mad(log1p(nFeature_RNA[is.finite(nFeature_RNA) & nFeature_RNA > 0]), constant = 1.4826),
+    .groups = "drop"
+  )
+
+bad_upper <- with(upper_thresholds,
+  !is.finite(mad_log_counts) | mad_log_counts <= 0 |
+  !is.finite(mad_log_features) | mad_log_features <= 0)
+if (any(bad_upper)) {
+  stop("Invalid/zero upper MAD for: ",
+       paste(upper_thresholds$beta_library[bad_upper], collapse = ", "))
+}
+
+upper_thresholds <- upper_thresholds %>%
+  mutate(
+    upper_nCount_RNA = expm1(median_log_counts + params$upper_counts_features_nmads * mad_log_counts),
+    upper_nFeature_RNA = expm1(median_log_features + params$upper_counts_features_nmads * mad_log_features)
+  )
+if (any(!is.finite(upper_thresholds$upper_nCount_RNA)) ||
+    any(!is.finite(upper_thresholds$upper_nFeature_RNA))) {
+  stop("Nonfinite upper thresholds; inspect inputs.")
+}
+
+qc_thresholds <- left_join(qc_thresholds, upper_thresholds, by = "beta_library")
+qc_decisions <- qc_decisions %>%
+  left_join(upper_thresholds, by = "beta_library") %>%
+  mutate(
+    high_nCount_RNA = is.finite(nCount_RNA) & nCount_RNA > upper_nCount_RNA,
+    high_nFeature_RNA = is.finite(nFeature_RNA) & nFeature_RNA > upper_nFeature_RNA,
+    putative_multiplet_MAD = high_nCount_RNA | high_nFeature_RNA,
+    keep_before_upper_MAD = keep_combined_qc,
+    keep_combined_qc = keep_before_upper_MAD & !putative_multiplet_MAD
+  )
+
+upper_MAD_summary <- qc_decisions %>%
+  group_by(beta_library) %>%
+  summarise(
+    n_cells = n(),
+    high_counts = sum(high_nCount_RNA),
+    high_features = sum(high_nFeature_RNA),
+    high_both = sum(high_nCount_RNA & high_nFeature_RNA),
+    cells_before_upper_screen = sum(keep_before_upper_MAD),
+    additional_cells_removed = sum(keep_before_upper_MAD & putative_multiplet_MAD),
+    final_cells_retained = sum(keep_combined_qc),
+    .groups = "drop"
+  )
+
+# Explicitly restore cell order before adding metadata.
+qc_decisions <- qc_decisions[
+  match(colnames(srt), qc_decisions$cell_id),
+  ,
+  drop = FALSE
+]
+
+metadata_to_add <- as.data.frame(qc_decisions[, c(
+  "beta_library",
+  "original_barcode",
+  "P_lower_mito",
+  "P_higher_mito",
+  "lower_nCount_RNA",
+  "lower_nFeature_RNA",
+  "low_nCount_RNA",
+  "low_nFeature_RNA",
+  "beta_unclassified",
+  "pass_low_mito_beta",
+  "upper_nCount_RNA", "upper_nFeature_RNA",
+  "high_nCount_RNA", "high_nFeature_RNA",
+  "putative_multiplet_MAD", "keep_before_upper_MAD",
+  "keep_combined_qc"
+)])
+
+rownames(metadata_to_add) <- qc_decisions$cell_id
+srt <- AddMetaData(srt, metadata = metadata_to_add)
+# Preserve the inherited QC flag in the metadata archive.
+if ("isOutlier" %in% names(srt[[]])) {
+  srt$isOutlier_original <- srt$isOutlier
+}
+
+# Final outlier flag for the filtering applied by this report.
+stopifnot(
+  is.logical(srt$keep_combined_qc),
+  !anyNA(srt$keep_combined_qc)
+)
+
+srt$isOutlier <- !srt$keep_combined_qc
+keep_cells <- colnames(srt)[!srt$isOutlier]
+
+if (!length(keep_cells)) {
+  stop("No cells pass combined QC. Review thresholds and beta results.")
+}
+
+srt_filtered <- subset(srt, cells = keep_cells)
+cells_after <- ncol(srt_filtered)
+
+print(qc_thresholds)
+```
+---
+
+## Filtering summary
+
+```{r filtering_summary, echo=TRUE}
+filtering_df <- data.frame(
+  step = c(
+    "Before filtering",
+    "Pass counts/features",
+    "Pass beta criterion",
+    "Pass lower and beta QC",
+    "Pass final QC including upper MAD"
+  ),
+  n_cells = c(
+    cells_before,
+    sum(!qc_decisions$low_nCount_RNA &
+        !qc_decisions$low_nFeature_RNA),
+    sum(qc_decisions$pass_low_mito_beta),
+    sum(qc_decisions$keep_before_upper_MAD),
+    cells_after
+  )
+)
+
+filtering_df$percent_of_original <- round(
+  100 * filtering_df$n_cells / cells_before,
+  2
+)
+
+kable(
+  filtering_df,
+  caption = paste(
+    "Counts/features and beta passes are independent totals;",
+    "combined QC requires both."
+  )
+)
+```
+
+---
+
+## Filtering summary per sample
+
+```{r per_sample_filtering, echo=TRUE}
+sample_filter_df <- qc_decisions %>%
+  group_by(beta_library) %>%
+  summarise(
+    cells_before = n(),
+    fail_low_counts = sum(low_nCount_RNA),
+    fail_low_features = sum(low_nFeature_RNA),
+    beta_unclassified = sum(beta_unclassified),
+    beta_below_probability = sum(
+      !beta_unclassified & !pass_low_mito_beta
+    ),
+    fail_high_counts = sum(high_nCount_RNA),
+    fail_high_features = sum(high_nFeature_RNA),
+    additional_upper_MAD_removals = sum(keep_before_upper_MAD & putative_multiplet_MAD),
+    cells_after = sum(keep_combined_qc),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    cells_removed = cells_before - cells_after,
+    percent_retained = round(
+      100 * cells_after / cells_before,
+      2
+    )
+  )
+
+kable(
+  sample_filter_df,
+  caption = paste(
+    "Per-library retention after combined QC.",
+    "Failure counts can overlap."
+  )
+)
+```
+
+## Upper MAD review
+
+```{r upper_MAD_review, fig.width=14, fig.height=12}
+kable(upper_MAD_summary, caption = "Incremental effects of the upper MAD screen")
+
+upper_review_plot <- ggplot(
+  qc_decisions %>% filter(is.finite(nCount_RNA), nCount_RNA > 0,
+                         is.finite(nFeature_RNA), nFeature_RNA > 0),
+  aes(nCount_RNA, nFeature_RNA, color = putative_multiplet_MAD)
+) +
+  geom_point(size = 0.35, alpha = 0.4) +
+  geom_vline(data = upper_thresholds, aes(xintercept = upper_nCount_RNA),
+             linetype = "dashed") +
+  geom_hline(data = upper_thresholds, aes(yintercept = upper_nFeature_RNA),
+             linetype = "dashed") +
+  scale_x_log10() + scale_y_log10() +
+  scale_color_manual(values = c("FALSE" = "grey65", "TRUE" = "firebrick"),
+                     name = "Upper MAD flag") +
+  facet_wrap(~beta_library, scales = "free", ncol = 3) +
+  labs(x = "Original RNA UMIs (log scale)",
+       y = "Original detected genes (log scale)",
+       title = "Upper-tail QC flags per library",
+       subtitle = "Dashed lines: per-library upper thresholds; flags are not confirmed doublets") +
+  theme_bw() + theme(strip.text = element_text(size = 8))
+print(upper_review_plot)
+```
+
+# QC after filtering
+
+## Violin plots
+
+```{r violin_plot_after_filtering, echo=TRUE}
+
+qc_violin_after_nCount_RNA <- make_qc_violin_plot(
+  srt_filtered,
+  c("nCount_RNA")
+)
+
+qc_violin_after_nFeature_RNA <- make_qc_violin_plot(
+  srt_filtered,
+  c("nFeature_RNA")
+)
+
+qc_violin_after_percent_mito <- make_qc_violin_plot(
+  srt_filtered,
+  c("percent.mito")
+)
+
+qc_violin_after_nCount_RNA
+qc_violin_after_nFeature_RNA
+qc_violin_after_percent_mito
+
+
+```
+
+## Scatter plots
+
+```{r scatter_plot_after_filtering, echo=TRUE}
+scatter_after1 <- make_feature_scatter(
+  srt_filtered,
+  "nCount_RNA",
+  "percent.mito",
+  "After filtering: counts vs mito"
+)
+
+scatter_after2 <- make_feature_scatter(
+  srt_filtered,
+  "nCount_RNA",
+  "nFeature_RNA",
+  "After filtering: counts vs features"
+)
+
+scatter_after1
+scatter_after2
+```
+
+---
+
+# Save outputs
+
+```{r save_outputs, echo=TRUE}
+write.csv(upper_thresholds,
+          file.path(params$out_dir, "upper_MAD_thresholds.csv"), row.names = FALSE)
+write.csv(upper_MAD_summary,
+          file.path(params$out_dir, "upper_MAD_retention_by_library.csv"), row.names = FALSE)
+if (isTRUE(params$save_qc_figures)) {
+  ggsave(file.path(qc_fig_dir, "upper_MAD_review_by_library.pdf"),
+         upper_review_plot, width = 14, height = 12)
+}
+write.csv(
+  qc_thresholds,
+  file.path(params$out_dir, "combined_qc_thresholds.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  qc_decisions,
+  file.path(params$out_dir, "combined_qc_cell_decisions.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  sample_filter_df,
+  file.path(params$out_dir, "combined_qc_retention_by_library.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  filtering_df,
+  file.path(params$out_dir, "combined_qc_retention_overall.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  list(
+    parameters = params,
+    thresholds = qc_thresholds,
+    upper_thresholds = upper_thresholds,
+    upper_screen = "Either metric > expm1(median(log1p(x)) + upper_nmads * mad(log1p(x)))",
+    beta_model_summary = bind_rows(
+      lapply(beta_results, function(x) x$summary)
+    )
+  ),
+  file.path(params$out_dir, "combined_qc_provenance.rds")
+)
+
+if (isTRUE(params$save_filtered_object)) {
+
+  # Archive all cells' metadata, including the detailed QC decisions.
+  saveRDS(
+    srt[[]],
+    file.path(params$out_dir, "metadata_before_QC_cleanup.rds")
+  )
+
+  intermediate_qc_cols <- c(
+    "isOutlier_original",
+    "isOutlier_before_beta_mad",
+    "P_lower_mito",
+    "P_higher_mito",
+    "lower_nCount_RNA",
+    "lower_nFeature_RNA",
+    "low_nCount_RNA",
+    "low_nFeature_RNA",
+    "beta_unclassified",
+    "pass_low_mito_beta",
+    "upper_nCount_RNA",
+    "upper_nFeature_RNA",
+    "high_nCount_RNA",
+    "high_nFeature_RNA",
+    "putative_multiplet_MAD",
+    "keep_before_upper_MAD",
+    "keep_combined_qc"
+  )
+
+  for (column in intersect(
+    intermediate_qc_cols,
+    names(srt_filtered[[]])
+  )) {
+    srt_filtered[[column]] <- NULL
+  }
+
+  stopifnot(
+    !anyNA(srt_filtered$isOutlier),
+    all(!srt_filtered$isOutlier)
+  )
+
+  filtered_object_file <- file.path(
+    obj_dir,
+    "srt_obj_filtered_beta_lower_upperMAD.rds"
+  )
+
+  saveRDS(srt_filtered, filtered_object_file)
+
+  cat("Saved filtered object to:\n", filtered_object_file, "\n")
+}
+
+if (isTRUE(params$save_qc_figures)) {
+  qc_plots <- list(
+    qc_violin_before_nCount_RNA = qc_violin_before_nCount_RNA,
+    qc_violin_before_nFeature_RNA = qc_violin_before_nFeature_RNA,
+    qc_violin_before_percent_mito = qc_violin_before_percent_mito,
+    qc_violin_after_nCount_RNA = qc_violin_after_nCount_RNA,
+    qc_violin_after_nFeature_RNA = qc_violin_after_nFeature_RNA,
+    qc_violin_after_percent_mito = qc_violin_after_percent_mito,
+    qc_scatter_before = scatter1 + scatter2,
+    qc_scatter_after = scatter_after1 + scatter_after2
+  )
+
+  for (plot_name in names(qc_plots)) {
+    save_qc_plot(
+      qc_plots[[plot_name]],
+      paste0(plot_name, ".pdf"),
+      qc_fig_dir
+    )
+  }
+}
+```
+
+# Session info
+
+```{r session_info, echo=TRUE}
+sessionInfo()
+```

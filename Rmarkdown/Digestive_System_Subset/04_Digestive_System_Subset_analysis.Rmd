@@ -1,0 +1,304 @@
+---
+title: "Digestive system subset: post-integration analysis"
+author: "Samantha Hoge"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: hide
+    fig_caption: true
+params:
+  input_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Digestive_System_Subset/Digestive_System_Subset_integrated_preembedding.rds"
+  output_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Digestive_System_Subset/Digestive_System_integrated_merged.rds"
+  out_dir: "/home/hogese/Subset_SEH_No_Mito/Digestive_System/"
+  featureplot_dir: "/home/hogese/Subset_SEH_No_Mito/Digestive_System_Subset/FeaturePlots/"
+  deg_csv: "/home/hogese/Excel_Spreadsheets/Various_DEG_Lists/Digestive_System.csv"
+  project_root: "/home/hogese/Mlig_scRNASeq_atlas/"
+  plot_helpers: "/home/hogese/00_plot_helpers.R"
+  additional_helpers: !r character(0)
+  annotation_file: "/home/hogese/Excel_Spreadsheets/Parsed_annotation.csv"
+  umap_min_dist: 0.3
+  seed: 42
+---
+
+## Overview and setup
+
+Converted from `Digestive_System_Subset_analysis(2).R`. Preserves the 40-PC
+PCA, PCs 1–15 for neighbors, resolution grid, selected resolution 0.2,
+RNA DEG helper calls, Excel exports, and gene feature plots. GO remains separate.
+
+The source script plots `sct_digestive_umap` without computing it. This report
+adds `RunUMAP()` using PCs 1–15 and the explicit `umap_min_dist` parameter (0.3).
+This recomputes the embedding from the current PCA; an older UMAP may differ.
+Unconditional `dev.off()` calls are removed, output directories are created,
+and clustree is restricted to numeric-resolution columns.
+
+Edit paths before knitting. Input defaults to the existing merged object as in
+the supplied script. For the first run after integration, use
+`Digestive_System_Subset_integrated_preembedding.rds` instead.
+Supply annotation data through `annotation_file` (RDS/CSV/TSV) or a helper
+that creates `ann_df`. Extra helper scripts can be listed in `additional_helpers`.
+Existing named reductions/graphs are recomputed; existing output figures and
+workbooks may be replaced. The output object path remains the source script's
+`Digestive_System_integrated_merged_2.rds`, separate from its default input.
+Update the separate GO report's input path if using this newly saved object.
+Not knitted against your data.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+  fig.align = "center", fig.width = 8, fig.height = 7)
+library(Seurat)
+library(scCustomize)
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(clustree)
+library(patchwork)
+library(openxlsx)
+set.seed(params$seed)
+for (directory in unique(c(params$out_dir, params$featureplot_dir,
+                           dirname(params$output_file))))
+  dir.create(directory, recursive = TRUE, showWarnings = FALSE)
+bootstrap <- file.path(params$project_root, "R", "source_report_functions.R")
+if (!file.exists(bootstrap)) stop("Project bootstrap missing: ", bootstrap)
+source(bootstrap)
+source_report_functions(base_dir = params$project_root, rel_dir = "R/report_utils",
+  files = c("io.R", "seurat.R", "umap_helpers.R"))
+for (helper in c(params$plot_helpers, unlist(params$additional_helpers))) {
+  if (!file.exists(helper)) stop("Helper file missing: ", helper)
+  source(helper)
+}
+if (nzchar(params$annotation_file)) {
+  if (!file.exists(params$annotation_file)) stop("annotation_file not found.")
+  extension <- tolower(tools::file_ext(params$annotation_file))
+  ann_df <- switch(extension,
+    rds = readRDS(params$annotation_file),
+    csv = read.csv(params$annotation_file, check.names = FALSE),
+    tsv = read.delim(params$annotation_file, check.names = FALSE),
+    stop("annotation_file must be RDS, CSV, or TSV."))
+}
+if (!exists("ann_df")) stop("Supply annotation_file or a helper that loads ann_df.")
+needed <- c("run_deg_pipeline", "write_deg_workbook_by_cluster", "make_feature_plot",
+  "clean_umap_theme", "add_umap_compass", "add_halo_labels")
+missing <- needed[!vapply(needed, exists, logical(1), mode = "function")]
+if (length(missing)) stop("Load missing functions using additional_helpers: ", paste(missing, collapse = ", "))
+if (!exists("theme_no_axes")) stop("Load theme_no_axes from your plotting helpers.")
+for (path in c(params$input_file, params$deg_csv))
+  if (!file.exists(path)) stop("Input file missing: ", path)
+if (normalizePath(params$input_file, mustWork = FALSE) ==
+    normalizePath(params$output_file, mustWork = FALSE))
+  stop("Use a separate output_file to preserve your input.")
+```
+
+## Load integrated object
+
+```{r load-object}
+# Once integration has been run
+out_dir <- params$out_dir
+
+Digestive_System <- readRDS(params$input_file)
+if (!all(c("RNA", "integrated") %in% Assays(Digestive_System)))
+  stop("Input requires RNA and integrated assays.")
+```
+
+## PCA, neighbors, clustering, and clustree
+
+```{r clustering}
+# Downstream UMAP / clustering
+DefaultAssay(Digestive_System) <- "integrated"
+
+Digestive_System <- RunPCA(
+  Digestive_System,
+  npcs = 40,
+  verbose = FALSE,
+  reduction.name = "sct_digestive_pca"
+)
+
+ElbowPlot_scCustom(Digestive_System, ndims = 40, reduction = "sct_digestive_pca")
+
+Digestive_System <- FindNeighbors(
+  Digestive_System,
+  reduction = "sct_digestive_pca",
+  dims = 1:15,
+  graph.name = c("sct_digestive_nn", "sct_digestive_snn")
+)
+
+Digestive_System <- FindClusters(
+  Digestive_System,
+  graph.name = "sct_digestive_snn",
+  resolution = c(0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0)
+)
+
+resolution_cols <- grep("^sct_digestive_snn_res\\.[0-9]+(\\.[0-9]+)?$",
+  colnames(Digestive_System[[]]), value = TRUE)
+p_tree <- clustree::clustree(Digestive_System[[]][, resolution_cols, drop = FALSE],
+  prefix = "sct_digestive_snn_res.")
+print(p_tree)
+
+ggsave(
+  filename = file.path(out_dir, "Digestive_System_Clustree.png"),
+  plot = p_tree,
+  width = 10,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+```
+
+## Compute UMAP and plot selected clusters
+
+```{r umap}
+Digestive_System <- RunUMAP(
+  Digestive_System, reduction = "sct_digestive_pca", dims = 1:15,
+  reduction.name = "sct_digestive_umap", min.dist = params$umap_min_dist,
+  seed.use = params$seed
+)
+Idents(Digestive_System) <- "sct_digestive_snn_res.0.2"
+p_r <- DimPlot_scCustom(
+  Digestive_System,
+  reduction = "sct_digestive_umap",
+  aspect_ratio = 1,
+  label = FALSE
+) +
+  theme_no_axes +
+  clean_umap_theme(legend_pos = "none", title = FALSE) +
+  coord_fixed(clip = "off")
+
+p_r <- add_halo_labels(
+  obj = Digestive_System,
+  p = p_r,
+  reduction = "sct_digestive_umap",
+  cluster_col = "sct_digestive_snn_res.0.2",
+  size = 6
+)
+
+p_r <- add_umap_compass(p_r, hjust_x = -0.02)
+
+p_r <- p_r +
+  ggtitle("Digestive subset") +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 16,
+      face = "bold"
+    )
+  )
+
+print(p_r)
+
+ggsave(
+  filename = file.path(out_dir, "Digestive_System_Clusters_0.2.png"),
+  plot = p_r,
+  width = 7,
+  height = 7,
+  dpi = 300,
+  bg = "white"
+)
+```
+
+## RNA marker analysis and Excel exports
+
+```{r markers}
+# Generating Diffferentially Expressed Genes
+DefaultAssay(Digestive_System) <- "RNA"
+Digestive_System[["RNA"]] <- JoinLayers(Digestive_System[["RNA"]])
+
+# Set identities
+cluster_col <- "sct_digestive_snn_res.0.2"
+stopifnot(cluster_col %in% colnames(Digestive_System@meta.data))
+
+Digestive_System$Digestive_cluster <- paste0(
+  "Digestive_",
+  Digestive_System[[cluster_col]][, 1]
+)
+
+# Inclusive DEGs (one workbook)
+inclusive_deg_digestive <- run_deg_pipeline(
+  Digestive_System,
+  ann_df,
+  logfc.threshold = 0.25,
+  min.pct = 0
+)
+
+write_deg_workbook_by_cluster(
+  inclusive_deg_digestive,
+  file.path(out_dir, "Digestive_0.2_Inclusive_DEGs_ByCluster.xlsx"),
+  sheet_prefix = "Digestive"
+)
+
+# Exclusive DEGs (one workbook)
+exclusive_deg_digestive <- run_deg_pipeline(
+  Digestive_System,
+  ann_df,
+  logfc.threshold = 2,
+  min.pct = 0.1
+) %>%
+  dplyr::filter(pct_ratio >= 4 | is.infinite(pct_ratio))
+
+write_deg_workbook_by_cluster(
+  exclusive_deg_digestive,
+  file.path(out_dir, "Digestive_0.2_Exclusive_DEGs_ByCluster.xlsx"),
+  sheet_prefix = "Digestive"
+)
+```
+
+## Gene feature plots
+
+```{r gene-plots}
+DefaultAssay(Digestive_System) <- "RNA"
+deg_csv <- params$deg_csv
+featureplot_dir <- params$featureplot_dir
+
+# Read a user-provided gene list; adjust column name here if needed.
+Digestive_dEGs <- read_csv(deg_csv, show_col_types = FALSE)
+
+if (!"Gene_ID" %in% names(Digestive_dEGs)) stop("Gene CSV must contain Gene_ID.")
+genes <- unique(Digestive_dEGs$Gene_ID)
+
+for (gene in genes) {
+  
+  gene_title <- gene
+  
+  gene_dash <- gsub("_", "-", gene)
+  
+  p <- make_feature_plot(
+    srt = Digestive_System,
+    gene_dash = gene_dash,
+    gene_title = gene_title,
+    reduction = "sct_digestive_umap"
+  )
+  
+  if (is.null(p)) next
+  
+  ggsave(
+    filename = file.path(
+      featureplot_dir,
+      paste0(gene_title, "_FeaturePlot_Latest.png")
+    ),
+    plot = p,
+    width = 6,
+    height = 6,
+    dpi = 600,
+    bg = "white"
+  )
+}
+```
+
+## Save final object
+
+```{r save-final}
+saveRDS(
+  Digestive_System,
+  params$output_file
+)
+```
+
+## Session information
+
+```{r session-info}
+writeLines(capture.output(sessionInfo()), file.path(params$out_dir, "Digestive_postanalysis_sessionInfo.txt"))
+sessionInfo()
+```

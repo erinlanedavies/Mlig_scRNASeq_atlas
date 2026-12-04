@@ -1,0 +1,662 @@
+---
+title: "Cluster 36: downstream analysis after SCT"
+author: "Samantha Hoge"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    theme: cosmo
+    code_folding: hide
+    fig_caption: true
+params:
+  merged_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Cluster36/srt_obj_norm_scaled_RNA_plus_SCT.rds"
+  sct_list_file: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Cluster36/sct_list.rds"
+  sample_id_col: "sample_id"
+  stage_col: "Stage"
+  out_dir: "/data/Mlig_scRNA_Seq/Subset_SEH_No_Mito/Cluster36/Downstream_RNA_v1"
+  run_tag: "c36_rna_v1"
+  nfeatures: 2000
+  npcs_compute: 30
+  dims_use: 20
+  k_param: 20
+  umap_neighbors: 20
+  umap_min_dist: 0.3
+  resolutions: !r c(0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0)
+  selected_resolution: 0.2
+  run_markers: true
+  overwrite_outputs: false
+  run_clustree: true
+  run_exclusive_markers: true
+  feature_genes: !r c("Mlig455-022121", "Mlig455-018778")
+  score_modules: false
+  module_gene_files:
+    Cathepsin_Phagocytic: ""
+    Protonephridia: ""
+    Somatic_Germline_Support: ""
+  module_gene_column: "gene"
+  overwrite_module_scores: false
+  run_coexpression: false
+  female_antrum_column: "Female Antrum"
+  coactivity_cutoff: 0.25
+  save_figures: true
+  figure_dpi: 300
+  seed: 42
+---
+
+## How to use
+
+Start from `srt_obj_norm_scaled_RNA_plus_SCT.rds` or `sct_list.rds`.
+Edit the YAML paths, then knit this report in a fresh R session. No integration
+or SCT fitting is performed. The selected resolution remains 0.2; an expanded
+resolution grid is provided for inspection without inventing a biological choice.
+All follow-ups use the selected named cluster column rather than generic
+`seurat_clusters` or an unavailable `c36_rna_expanded_res.0.4`.
+
+PCA, neighbors, clustering, UMAP, QC, markers, feature plots, and final saves
+run by default. Module scoring and coexpression have explicit switches:
+
+- `score_modules: true`: provide the three CSV gene lists, each with a `gene`
+  column. Existing score columns are retained unless explicitly allowing replacement.
+- `run_coexpression: true`: requires those scores (existing or newly computed),
+  an existing female-antrum score, and the two configured RNA genes. Set
+  `female_antrum_column` to its exact metadata name; no space/dot conversion is assumed.
+
+Disabled sections are reported explicitly. Enabled sections with missing inputs
+stop with an explanation. A base analyzed checkpoint is saved before optional
+follow-ups; the final object is saved again after module scoring.
+
+Dependencies: Seurat, scCustomize, ggplot2, patchwork, knitr, Matrix; clustree
+when enabled. Use R Markdown/Pandoc for HTML rendering. GO dependencies
+are loaded only by the separate GO report.
+No R runtime or input Seurat data was available during generation; this report
+has not been knitted against your data.
+
+## Approach
+
+Use all subset cells together without integration. Load the already-merged object
+from Step 03; only merge the per-sample list if that merged file is unavailable.
+Use original RNA counts for pooled LogNormalize, variable-feature selection, and
+scaling. Existing SCT assays remain in the object but are not used here. No
+per-library PCA or SCT fitting is performed. Mitochondrial percentage is shown
+as a diagnostic rather than automatically regressed out.
+
+The defaults are exploratory starting settings, not optimized parameters.
+Check whether `2_Adult_Unsorted` and `2_Adult_Unsorted_DASH` are independent
+libraries before running. Unique cell names alone cannot exclude duplicated
+biological cells. This report never removes cells based on sample names.
+
+## Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      fig.align = "center", fig.width = 10,
+                      fig.height = 6, dpi = 150)
+library(Seurat)
+library(scCustomize)
+library(ggplot2)
+library(patchwork)
+library(knitr)
+set.seed(params$seed)
+for (key in c("nfeatures", "npcs_compute", "dims_use", "k_param", "umap_neighbors")) {
+  value <- params[[key]]
+  if (length(value) != 1L || !is.finite(value) || value < 2 || value != floor(value))
+    stop(key, " must be a finite integer >= 2.")
+}
+if (!is.finite(params$coactivity_cutoff)) stop("coactivity_cutoff must be finite.")
+existing_output <- file.path(params$out_dir, paste0(params$run_tag, "_analyzed.rds"))
+if (file.exists(existing_output) && !isTRUE(params$overwrite_outputs))
+  stop("Output exists. Choose a new out_dir/run_tag or set overwrite_outputs: true.")
+dir.create(params$out_dir, recursive = TRUE, showWarnings = FALSE)
+figure_dir <- file.path(params$out_dir, "figures")
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+tag <- params$run_tag
+if (!grepl("^[A-Za-z][A-Za-z0-9_]*$", tag)) stop("Use an alphanumeric run_tag starting with a letter; underscores are allowed.")
+pca_name <- paste0("pca_", tag)
+umap_name <- paste0("umap_", tag)
+graph_names <- paste0(tag, c("_nn", "_snn"))
+cluster_col <- function(res) paste0(tag, "_res", format(res, scientific = FALSE, trim = TRUE))
+save_plot <- function(p, name, width = 10, height = 6) {
+  if (isTRUE(params$save_figures)) {
+    for (ext in c("pdf", "png")) {
+      ggsave(file.path(figure_dir, paste0(tag, "_", name, ".", ext)),
+             p, width = width, height = height, units = "in",
+             dpi = params$figure_dpi, bg = "white")
+    }
+  }
+  print(p)
+}
+```
+
+## Load merged object, or merge once
+
+```{r load}
+if (file.exists(params$merged_file)) {
+  input_source <- params$merged_file
+  srt_obj <- readRDS(params$merged_file)
+  cat("Loaded already-merged object:", params$merged_file, "\n")
+} else {
+  if (!file.exists(params$sct_list_file)) stop("Neither merged object nor sample list exists. Check input paths.")
+  input_source <- params$sct_list_file
+  sample_list <- readRDS(params$sct_list_file)
+  if (!is.list(sample_list) || !length(sample_list) ||
+      !all(vapply(sample_list, inherits, logical(1), what = "Seurat"))) {
+    stop("Expected a nonempty list of Seurat objects.")
+  }
+  # Preserve existing cell names when unique; merge adds suffixes if needed.
+  # Sample identity must already be stored in metadata.
+  srt_obj <- if (length(sample_list) == 1L) sample_list[[1]] else
+    merge(x = sample_list[[1]], y = sample_list[-1],
+          merge.data = FALSE, merge.dr = FALSE, project = tag)
+  rm(sample_list)
+}
+stopifnot(inherits(srt_obj, "Seurat"))
+if (!"RNA" %in% Assays(srt_obj)) stop("RNA assay with original counts is required.")
+DefaultAssay(srt_obj) <- "RNA"
+if (!params$sample_id_col %in% colnames(srt_obj[[]])) stop("Missing sample metadata column.")
+sample_ids <- as.character(srt_obj[[]][[params$sample_id_col]])
+if (anyNA(sample_ids) || any(!nzchar(sample_ids))) stop("Missing or empty sample IDs.")
+if (anyDuplicated(colnames(srt_obj))) stop("Duplicated cell names.")
+if (any(c(pca_name, umap_name) %in% Reductions(srt_obj)) ||
+    any(graph_names %in% Graphs(srt_obj)) ||
+    any(startsWith(colnames(srt_obj[[]]), paste0(tag, "_")))) {
+  stop("run_tag already exists in the input. Choose a new run_tag.")
+}
+srt_obj[[paste0(tag, "_input_ident")]] <- as.character(Idents(srt_obj))
+had_old_clusters <- "seurat_clusters" %in% colnames(srt_obj[[]])
+if (had_old_clusters) old_clusters <- srt_obj$seurat_clusters
+if (inherits(srt_obj[["RNA"]], "Assay5")) srt_obj <- JoinLayers(srt_obj, assay = "RNA")
+counts <- GetAssayData(srt_obj, assay = "RNA", layer = "counts")
+if (!nrow(counts) || !ncol(counts) || any(Matrix::colSums(counts) <= 0)) {
+  stop("RNA counts must be present with positive totals for all cells.")
+}
+rm(counts)
+kable(as.data.frame(sort(table(sample_ids), decreasing = TRUE)),
+      col.names = c("Sample", "Cells"), caption = "Input cells by sample")
+cat("Cells:", ncol(srt_obj), " RNA features:", nrow(srt_obj[["RNA"]]), "\n")
+```
+
+## Pooled RNA preprocessing
+
+```{r normalize}
+srt_obj <- NormalizeData(srt_obj, assay = "RNA", normalization.method = "LogNormalize",
+                         scale.factor = 10000, verbose = FALSE)
+srt_obj <- FindVariableFeatures(srt_obj, assay = "RNA", selection.method = "vst",
+                                nfeatures = params$nfeatures, verbose = FALSE)
+features <- VariableFeatures(srt_obj[["RNA"]])
+srt_obj <- ScaleData(srt_obj, assay = "RNA", features = features,
+                     vars.to.regress = NULL, verbose = FALSE)
+scaled <- GetAssayData(srt_obj, assay = "RNA", layer = "scale.data")
+features <- intersect(features, rownames(scaled))
+feature_sd <- apply(scaled[features, , drop = FALSE], 1, sd)
+features <- features[is.finite(feature_sd) & feature_sd > 0]
+npcs <- as.integer(min(params$npcs_compute, ncol(srt_obj) - 1L, length(features) - 1L))
+if (npcs < 2L) stop("Insufficient cells or variable features for PCA.")
+if (params$dims_use < 2 || params$dims_use > npcs) stop("dims_use must be between 2 and the available PCA count: ", npcs)
+rm(scaled, feature_sd)
+srt_obj <- RunPCA(srt_obj, assay = "RNA", features = features, npcs = npcs,
+                  reduction.name = pca_name, reduction.key = "SUBPC_",
+                  seed.use = params$seed, verbose = FALSE)
+save_plot(ElbowPlot(srt_obj, reduction = pca_name, ndims = npcs), "PCA_elbow")
+VizDimLoadings(srt_obj, reduction = pca_name, dims = 1:min(6L, npcs), nfeatures = 12)
+```
+
+## Neighbors and exploratory clustering
+
+```{r cluster}
+dims <- seq_len(as.integer(params$dims_use))
+resolutions <- sort(unique(c(params$resolutions, params$selected_resolution)))
+if (any(!is.finite(resolutions)) || any(resolutions <= 0)) stop("Resolutions must be positive.")
+srt_obj <- FindNeighbors(srt_obj, reduction = pca_name, dims = dims,
+                         k.param = min(as.integer(params$k_param), ncol(srt_obj) - 1L),
+                         graph.name = graph_names, verbose = FALSE)
+for (res in resolutions) {
+  srt_obj <- FindClusters(srt_obj, graph.name = graph_names[2], resolution = res,
+                          cluster.name = cluster_col(res), algorithm = 1,
+                          random.seed = params$seed, verbose = FALSE)
+}
+# Restore the original generic cluster column; new results have named columns.
+if (had_old_clusters) srt_obj$seurat_clusters <- old_clusters else srt_obj$seurat_clusters <- NULL
+selected_col <- cluster_col(params$selected_resolution)
+Idents(srt_obj) <- selected_col
+srt_obj <- RunUMAP(srt_obj, reduction = pca_name, dims = dims,
+                   n.neighbors = min(as.integer(params$umap_neighbors), ncol(srt_obj) - 1L),
+                   min.dist = params$umap_min_dist,
+                   reduction.name = umap_name, reduction.key = "SUBUMAP_",
+                   seed.use = params$seed, verbose = FALSE)
+kable(data.frame(resolution = resolutions,
+                 n_clusters = vapply(resolutions, function(r)
+                   length(unique(srt_obj[[]][[cluster_col(r)]])), integer(1))),
+      caption = "Exploratory cluster counts")
+```
+
+## Cluster stability tree
+
+```{r stability-tree}
+if (isTRUE(params$run_clustree)) {
+  if (!requireNamespace("clustree", quietly = TRUE)) stop("Install clustree or disable run_clustree.")
+  tree_data <- srt_obj[[]][, vapply(resolutions, cluster_col, character(1)), drop = FALSE]
+  if (ncol(tree_data) >= 2L)
+    save_plot(clustree::clustree(tree_data, prefix = paste0(tag, "_res")), "clustree", 12, 10)
+} else cat("Clustree disabled.\n")
+```
+
+## Embeddings by cluster, sample, and stage
+
+```{r embeddings, fig.width=14, fig.height=6}
+p_cluster <- DimPlot_scCustom(seurat_object = srt_obj, reduction = umap_name, aspect_ratio = 1,
+                               group.by = selected_col, label = TRUE, pt.size = 1)
+p_sample <- DimPlot_scCustom(seurat_object = srt_obj, reduction = umap_name,
+                              group.by = params$sample_id_col, pt.size = 1)
+save_plot(p_cluster | p_sample, "UMAP_clusters_samples", 14, 6)
+if (params$stage_col %in% colnames(srt_obj[[]])) {
+  save_plot(DimPlot_scCustom(seurat_object = srt_obj, reduction = umap_name, aspect_ratio = 1,
+                             group.by = params$stage_col, pt.size = 1), "UMAP_stage")
+} else {
+  cat("Stage column absent; stage plot omitted. Stage was not inferred from names.\n")
+}
+save_plot(DimPlot_scCustom(seurat_object = srt_obj, reduction = pca_name,
+                           group.by = selected_col, pt.size = 1), "PCA_clusters")
+```
+
+```{r resolutions, fig.width=12, fig.height=8}
+plots <- lapply(resolutions, function(r) {
+  DimPlot_scCustom(seurat_object = srt_obj, reduction = umap_name, aspect_ratio = 1,
+                   group.by = cluster_col(r), label = TRUE, pt.size = 1) +
+    ggtitle(paste("Resolution", r))
+})
+save_plot(wrap_plots(plots, ncol = 2), "UMAP_resolution_comparison", 12, 8)
+```
+
+## QC and sample support
+
+```{r qc, fig.width=12, fig.height=5}
+qc <- intersect(c("nCount_RNA", "nFeature_RNA", "percent.mito"), colnames(srt_obj[[]]))
+if (length(qc)) {
+  save_plot(FeaturePlot(srt_obj, reduction = umap_name, features = qc,
+                        order = TRUE, ncol = length(qc)), "UMAP_QC", 12, 5)
+}
+composition <- table(sample = srt_obj[[]][[params$sample_id_col]],
+                     cluster = srt_obj[[]][[selected_col]])
+kable(as.data.frame.matrix(composition), caption = "Cell counts: sample by subcluster")
+write.csv(as.data.frame.matrix(composition),
+          file.path(params$out_dir, paste0(tag, "_sample_by_cluster_counts.csv")))
+props <- as.data.frame(prop.table(composition, margin = 1))
+p <- ggplot(props, aes(x = sample, y = Freq, fill = cluster)) +
+  geom_col() + theme_classic() +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+  labs(x = NULL, y = "Fraction of each sample's subset cells", fill = "Subcluster")
+save_plot(p, "sample_cluster_proportions", 12, 6)
+```
+
+These proportions describe this subset only, not whole-animal cell abundance.
+Inspect PC loadings, QC, marker coherence, and sample/stage support before assigning
+biological labels. A continuous population need not be split into discrete types.
+
+## Optional exploratory markers
+
+```{r markers}
+if (isTRUE(params$run_markers)) {
+  # Uses log-normalized RNA, not the retained multi-model SCT assay.
+  markers <- FindAllMarkers(srt_obj, assay = "RNA", slot = "data", test.use = "wilcox",
+                             only.pos = TRUE, min.pct = 0.1,
+                             logfc.threshold = 0.25, random.seed = params$seed,
+                             verbose = FALSE)
+  write.csv(markers, file.path(params$out_dir, paste0(tag, "_RNA_markers.csv")), row.names = FALSE)
+  if (nrow(markers) && "avg_log2FC" %in% names(markers)) {
+    kable(head(markers, 20), caption = "First exploratory marker results")
+    top <- unlist(lapply(split(markers, markers$cluster), function(d) {
+      head(d$gene[order(d$avg_log2FC, decreasing = TRUE)], 5)
+    }), use.names = FALSE)
+    save_plot(DotPlot(srt_obj, assay = "RNA", features = unique(top),
+                       group.by = selected_col) + RotatedAxis(), "marker_dotplot", 14, 7)
+  }
+}
+```
+
+Marker tests are exploratory cell-level comparisons. They do not replace
+replicate-aware differential expression for developmental-stage comparisons.
+
+## Marker exports and requested genes
+
+Inclusive marker results are the preceding RNA Wilcoxon table (logFC 0.25,
+min.pct 0.1). Exclusive markers are independently tested at logFC 2/min.pct 0.1
+and filtered by pct.1/pct.2 >= 4. A zero denominator with positive pct.1 is
+infinite. Both full and adjusted-p < 0.05 tables are saved. These explicit
+settings do not claim equivalence to an unavailable custom DEG helper.
+
+```{r marker-exports}
+if (isTRUE(params$run_markers) && exists("markers")) {
+  if ("p_val_adj" %in% names(markers))
+    write.csv(markers[!is.na(markers$p_val_adj) & markers$p_val_adj < 0.05, , drop = FALSE],
+      file.path(params$out_dir, paste0(tag, "_RNA_markers_padj005.csv")), row.names = FALSE)
+}
+if (isTRUE(params$run_exclusive_markers)) {
+  Idents(srt_obj) <- selected_col
+  exclusive <- FindAllMarkers(srt_obj, assay = "RNA", slot = "data", test.use = "wilcox",
+    only.pos = TRUE, min.pct = 0.1, logfc.threshold = 2,
+    random.seed = params$seed, verbose = FALSE)
+  if (nrow(exclusive)) {
+    exclusive$pct_ratio <- ifelse(exclusive$pct.2 == 0,
+      ifelse(exclusive$pct.1 > 0, Inf, NA_real_), exclusive$pct.1 / exclusive$pct.2)
+    exclusive <- exclusive[!is.na(exclusive$pct_ratio) & exclusive$pct_ratio >= 4, , drop = FALSE]
+  }
+  write.csv(exclusive, file.path(params$out_dir, paste0(tag, "_exclusive_markers.csv")), row.names = FALSE)
+  if ("p_val_adj" %in% names(exclusive))
+    write.csv(exclusive[!is.na(exclusive$p_val_adj) & exclusive$p_val_adj < 0.05, , drop = FALSE],
+      file.path(params$out_dir, paste0(tag, "_exclusive_markers_padj005.csv")), row.names = FALSE)
+}
+requested_genes <- unique(gsub("_", "-", as.character(params$feature_genes), fixed = TRUE))
+present_genes <- intersect(requested_genes, rownames(srt_obj[["RNA"]]))
+write.csv(data.frame(gene = requested_genes, present = requested_genes %in% present_genes),
+  file.path(params$out_dir, paste0(tag, "_feature_gene_audit.csv")), row.names = FALSE)
+for (gene in present_genes) {
+  p <- scCustomize::FeaturePlot_scCustom(seurat_object = srt_obj, features = gene,
+    reduction = umap_name, aspect_ratio = 1)
+  save_plot(p, paste0("gene_", gsub("[^A-Za-z0-9_-]", "_", gene)), 7, 6)
+}
+```
+
+## Save base checkpoint
+
+```{r checkpoint}
+base_file <- file.path(params$out_dir, paste0(tag, "_base_analyzed.rds"))
+saveRDS(srt_obj, base_file)
+```
+
+## Optional module scoring
+
+Scores use pooled log-normalized RNA, seed 42 by default, and present genes
+only. Gene IDs are trimmed/deduplicated and underscores become hyphens.
+Scores are relative to this object and control-gene selection; they are not
+absolute expression or validated cell-identity probabilities.
+
+```{r module-scoring}
+module_columns <- c(
+  Cathepsin_Phagocytic = "cl36_module_Cathepsin_Phagocytic_Score",
+  Protonephridia = "cl36_module_Protonephridia_Score",
+  Somatic_Germline_Support = "cl36_module_Somatic_Germline_Support_Score")
+if (isTRUE(params$score_modules)) {
+  audit_rows <- list()
+  for (module in names(module_columns)) {
+    score_col <- module_columns[[module]]
+    if (score_col %in% colnames(srt_obj[[]]) && !isTRUE(params$overwrite_module_scores)) {
+      cat("Retaining existing score:", score_col, "\n")
+      next
+    }
+    path <- params$module_gene_files[[module]]
+    if (is.null(path) || !nzchar(path) || !file.exists(path))
+      stop("Provide module_gene_files for ", module, "; expected CSV with column ", params$module_gene_column)
+    gene_table <- read.csv(path, check.names = FALSE, stringsAsFactors = FALSE)
+    if (!params$module_gene_column %in% names(gene_table)) stop("Missing module gene column in ", path)
+    genes <- trimws(as.character(gene_table[[params$module_gene_column]]))
+    genes <- unique(gsub("_", "-", genes[!is.na(genes) & nzchar(genes)], fixed = TRUE))
+    used <- intersect(genes, rownames(srt_obj[["RNA"]]))
+    if (!length(used)) stop("No matching RNA genes for ", module)
+    audit_rows[[module]] <- data.frame(module = module, gene = genes, present = genes %in% used)
+    temporary <- paste0(tag, "_TEMP_MODULE_")
+    while (paste0(temporary, "1") %in% colnames(srt_obj[[]])) temporary <- paste0(temporary, "_")
+    srt_obj <- AddModuleScore(srt_obj, features = list(used), assay = "RNA", slot = "data",
+      name = temporary, search = FALSE, seed = params$seed)
+    srt_obj[[score_col]] <- srt_obj[[]][[paste0(temporary, "1")]]
+    srt_obj[[paste0(temporary, "1")]] <- NULL
+  }
+  if (length(audit_rows)) write.csv(do.call(rbind, audit_rows),
+    file.path(params$out_dir, paste0(tag, "_module_gene_audit.csv")), row.names = FALSE)
+} else cat("Module scoring disabled; existing scores retained.\n")
+module_columns <- c(module_columns, Female.Antrum = params$female_antrum_column)
+module_summary <- list()
+for (module in names(module_columns)) {
+  column <- module_columns[[module]]
+  if (!column %in% colnames(srt_obj[[]])) next
+  scores <- srt_obj[[]][[column]]
+  if (!is.numeric(scores) || any(!is.finite(scores))) stop("Invalid module scores: ", column)
+  xy_module <- Embeddings(srt_obj, umap_name)[colnames(srt_obj), 1:2, drop = FALSE]
+  module_df <- data.frame(x = xy_module[, 1], y = xy_module[, 2], value = scores)
+  module_df <- module_df[order(module_df$value), , drop = FALSE]
+  p <- ggplot(module_df, aes(x, y, color = value)) + geom_point(size = 0.4) +
+    scale_color_viridis_c(name = "Module score") + coord_fixed() + theme_void() +
+    labs(title = module, subtitle = "Full observed scores, including negative values")
+  save_plot(p, paste0("module_", module), 7, 6)
+  module_summary[[module]] <- do.call(rbind, lapply(split(scores, srt_obj[[]][[selected_col]]), function(x)
+    data.frame(module = module, n_cells = length(x), mean = mean(x), median = median(x),
+      sd = sd(x), percent_above_zero = 100 * mean(x > 0))))
+  module_summary[[module]]$cluster <- rownames(module_summary[[module]])
+}
+if (length(module_summary)) write.csv(do.call(rbind, module_summary),
+  file.path(params$out_dir, paste0(tag, "_module_summary.csv")), row.names = FALSE)
+```
+
+## Optional continuous associations and categorical coactivity
+
+This section embeds the supplied standalone coexpression analysis. It uses the
+newly selected clustering and current UMAP. Continuous correlations include
+negative module scores and zero gene expression. Categorical activity uses
+module score >= the configured cutoff and raw RNA counts > 0 for genes.
+The cutoff is exploratory and does not enter Spearman correlations.
+Shared module genes can induce associations. Correlations are descriptive;
+pooled-cell associations do not replace replicate-aware inference.
+When enabled this section exports its full PNG/PDF and CSV collection,
+independently of the base `save_figures` switch.
+
+```{r coexpression, eval=isTRUE(params$run_coexpression), fig.width=10, fig.height=8}
+local({
+analysis_obj <- srt_obj
+cluster_col <- selected_col
+reduction_use <- umap_name
+output_dir <- file.path(params$out_dir, "Coexpression_modules")
+module_cutoffs <- setNames(rep(params$coactivity_cutoff, length(module_columns)), names(module_columns))
+pair_point_size <- 0.4
+scatter_point_size <- 0.4
+meta <- analysis_obj[[]]
+cells <- colnames(analysis_obj)
+meta <- meta[cells, , drop = FALSE]
+missing <- setdiff(unname(module_columns), colnames(meta))
+if (length(missing)) stop("Missing metadata columns: ", paste(missing, collapse = ", "),
+                         "\nAvailable related columns: ",
+                         paste(grep("module|antrum", colnames(meta), value = TRUE, ignore.case = TRUE), collapse = ", "))
+if (!cluster_col %in% colnames(meta)) stop("Missing cluster_col: ", cluster_col)
+if (anyNA(meta[[cluster_col]])) stop("Cluster assignments contain NA.")
+if (!reduction_use %in% Reductions(analysis_obj)) stop("Available reductions: ", paste(Reductions(analysis_obj), collapse = ", "))
+if (!"RNA" %in% Assays(analysis_obj)) stop("RNA assay required.")
+if (!setequal(names(module_cutoffs), names(module_columns)) ||
+    any(!is.finite(module_cutoffs))) stop("Supply a finite cutoff for every module.")
+for (column in module_columns) {
+  if (!is.numeric(meta[[column]]) || any(!is.finite(meta[[column]])))
+    stop("Module scores must be numeric and finite: ", column)
+}
+# Internal RNA IDs have dashes; displayed/exported IDs have underscores.
+gene_ids <- c("Mlig455-022121", "Mlig455-018778")
+gene_labels <- gsub("-", "_", gene_ids, fixed = TRUE)
+if (length(setdiff(gene_ids, rownames(analysis_obj[["RNA"]]))))
+  stop("Missing RNA genes: ", paste(setdiff(gene_ids, rownames(analysis_obj[["RNA"]])), collapse = ", "))
+if (inherits(analysis_obj[["RNA"]], "Assay5")) analysis_obj <- JoinLayers(analysis_obj, assay = "RNA")
+if (!all(c("counts", "data") %in% Layers(analysis_obj[["RNA"]])))
+  stop("RNA counts and normalized data layers required. Normalize RNA first.")
+counts <- LayerData(analysis_obj, assay = "RNA", layer = "counts")
+rna_data <- LayerData(analysis_obj, assay = "RNA", layer = "data")
+stopifnot(all(cells %in% colnames(counts)), all(cells %in% colnames(rna_data)))
+gene_expression <- t(as.matrix(rna_data[gene_ids, cells, drop = FALSE]))
+gene_detected <- t(as.matrix(counts[gene_ids, cells, drop = FALSE])) > 0
+colnames(gene_expression) <- colnames(gene_detected) <- gene_labels
+rm(counts, rna_data)
+values <- as.data.frame(meta[, unname(module_columns), drop = FALSE])
+names(values) <- names(module_columns)
+values <- cbind(values, as.data.frame(gene_expression))
+if (any(!is.finite(as.matrix(values)))) stop("Expression contains nonfinite values.")
+active <- as.data.frame(lapply(names(module_columns), function(m) values[[m]] >= module_cutoffs[[m]]))
+names(active) <- names(module_columns)
+active <- cbind(active, as.data.frame(gene_detected))
+xy <- Embeddings(analysis_obj, reduction = reduction_use)[cells, 1:2, drop = FALSE]
+stopifnot(all(is.finite(xy)), length(cells) > 0)
+for (d in c("tables", "png/continuous", "png/pairs", "png/correlations", "pdf"))
+  dir.create(file.path(output_dir, d), recursive = TRUE, showWarnings = FALSE)
+write_table <- function(x, name) write.csv(x, file.path(output_dir, "tables", name), row.names = FALSE, na = "NA")
+slug <- function(x) gsub("[^A-Za-z0-9_.-]", "_", x)
+write_table(data.frame(module = names(module_columns), metadata_column = unname(module_columns),
+                       coactivity_cutoff = unname(module_cutoffs[names(module_columns)])), "module_key_and_cutoffs.csv")
+write_table(data.frame(gene_id = gene_labels, RNA_lookup_id = gene_ids), "gene_key.csv")
+write_table(cbind(data.frame(cell = cells, cluster = as.character(meta[[cluster_col]])), values), "cell_scores_and_expression.csv")
+
+# 3. CORRELATIONS AND CO-ACTIVITY: ALL CELLS AND EACH EXISTING CLUSTER ------------
+# All module-module combinations plus the three requested targeted comparisons.
+module_pairs <- combn(names(module_columns), 2, simplify = FALSE)
+target_pairs <- list(c("Mlig455_022121", "Female.Antrum"),
+                     c("Mlig455_018778", "Somatic_Germline_Support"),
+                     c("Mlig455_018778", "Mlig455_022121"))
+pairs <- c(module_pairs, target_pairs)
+scopes <- c(list(all_cells = seq_along(cells)),
+            setNames(split(seq_along(cells), as.character(meta[[cluster_col]])),
+                     paste0("cluster_", names(split(seq_along(cells), as.character(meta[[cluster_col]]))))))
+safe_rho <- function(a, b) {
+  if (length(a) < 2 || length(unique(a)) < 2 || length(unique(b)) < 2) return(NA_real_)
+  unname(cor(a, b, method = "spearman"))
+}
+rows <- list(); matrices <- list()
+for (scope in names(scopes)) {
+  ii <- scopes[[scope]]; n <- length(ii)
+  # Full six-feature matrix also includes other exploratory gene-module associations.
+  rho <- matrix(NA_real_, ncol(values), ncol(values), dimnames = list(names(values), names(values)))
+  for (a in names(values)) for (b in names(values)) rho[a, b] <- safe_rho(values[[a]][ii], values[[b]][ii])
+  matrices[[scope]] <- rho
+  write.csv(rho, file.path(output_dir, "tables", paste0(slug(scope), "_spearman_matrix.csv")), na = "NA")
+  for (p in pairs) {
+    a <- active[[p[1]]][ii]; b <- active[[p[2]]][ii]
+    nn <- c(sum(a & !b), sum(!a & b), sum(a & b), sum(!a & !b))
+    rows[[length(rows) + 1L]] <- data.frame(scope = scope, n_cells = n, A = p[1], B = p[2],
+      spearman_rho = rho[p[1], p[2]], n_A_only = nn[1], n_B_only = nn[2], n_both = nn[3], n_neither = nn[4],
+      pct_A_only = 100 * nn[1]/n, pct_B_only = 100 * nn[2]/n, pct_both = 100 * nn[3]/n,
+      pct_neither = 100 * nn[4]/n, pct_B_given_A = if (sum(a)) 100 * nn[3]/sum(a) else NA_real_,
+      pct_A_given_B = if (sum(b)) 100 * nn[3]/sum(b) else NA_real_)
+  }
+}
+write_table(do.call(rbind, rows), "requested_pairs_correlations_and_coactivity.csv")
+
+# 4. CONTINUOUS FEATURE UMAPS ---------------------------------------------------
+# Explicit continuous scales retain negative module scores without thresholding.
+continuous <- lapply(names(values), function(feature) {
+  d <- data.frame(x = xy[, 1], y = xy[, 2], value = values[[feature]])
+  d <- d[order(d$value), , drop = FALSE]
+  ggplot(d, aes(x, y, color = value)) + geom_point(size = pair_point_size) +
+    scale_color_viridis_c(name = if (feature %in% names(module_columns)) "Module score" else "RNA expression") +
+    coord_fixed() + theme_void(base_size = 10) +
+    labs(title = feature, subtitle = if (feature %in% names(module_columns)) "Existing module score; all values shown" else "RNA normalized expression")
+})
+for (p in continuous) print(p)
+for (i in seq_along(continuous)) ggsave(file.path(output_dir, "png/continuous", paste0(slug(names(values)[i]), ".png")),
+  continuous[[i]], width = 7, height = 6, dpi = 400, bg = "white")
+ggsave(file.path(output_dir, "pdf/continuous_scores_and_genes.pdf"), wrap_plots(continuous, ncol = 2),
+       width = 14, height = 18, limitsize = FALSE, bg = "white")
+
+# 5. PAIR UMAPS AND CONTINUOUS ASSOCIATION SCATTERS ------------------------------
+# Gene active = raw RNA count > 0; module active = score >= configured cutoff.
+# Every cell is included. Both-active cells are opaque and drawn last.
+colors <- c("Neither" = "grey85", "A only" = "#D8B775", "B only" = "#D99DBD", "Both" = "#0072B2")
+criterion <- function(f) if (f %in% names(module_columns)) paste0("score >= ", module_cutoffs[[f]]) else "RNA counts > 0"
+axis_label <- function(f) paste0(f, if (f %in% names(module_columns)) " (module score)" else " (RNA normalized expression)")
+umaps <- scatters <- list()
+for (p in pairs) {
+  a <- active[[p[1]]]; b <- active[[p[2]]]
+  category <- ifelse(a & b, "Both", ifelse(a, "A only", ifelse(b, "B only", "Neither")))
+  df <- data.frame(x = xy[, 1], y = xy[, 2], category = factor(category, levels = names(colors)))
+  df <- df[order(df$category), , drop = FALSE]
+  title <- paste(p, collapse = " / ")
+  u <- ggplot(df, aes(x, y, color = category)) +
+    geom_point(size = pair_point_size, alpha = 1) +
+    scale_color_manual(values = colors, drop = FALSE) + coord_fixed() +
+    labs(title = title, subtitle = sprintf("Both active: %.1f%% of all %d cells", 100 * mean(a & b), length(cells)),
+         caption = paste0("A: ", criterion(p[1]), "; B: ", criterion(p[2])), color = NULL) +
+    theme_void(base_size = 9) + theme(legend.position = "bottom", plot.title = element_text(size = 10),
+                                    plot.caption = element_text(size = 7)) +
+    guides(color = guide_legend(override.aes = list(size = 2)))
+  rho <- safe_rho(values[[p[1]]], values[[p[2]]])
+  s <- ggplot(data.frame(A = values[[p[1]]], B = values[[p[2]]]), aes(A, B)) +
+    geom_point(size = scatter_point_size, alpha = 0.25) + theme_classic(base_size = 10) +
+    labs(title = title, subtitle = paste0("Spearman rho = ", if (is.na(rho)) "NA (constant feature or <2 cells)" else sprintf("%.3f", rho),
+                                         "; n = ", length(cells)), x = axis_label(p[1]), y = axis_label(p[2]))
+  nm <- paste(p, collapse = "__")
+  print(u); print(s)
+  umaps[[nm]] <- u; scatters[[nm]] <- s
+  ggsave(file.path(output_dir, "png/pairs", paste0(slug(nm), "_UMAP.png")), u, width = 8, height = 6, dpi = 400, bg = "white")
+  ggsave(file.path(output_dir, "png/pairs", paste0(slug(nm), "_scatter.png")), s, width = 8, height = 6, dpi = 400, bg = "white")
+}
+ggsave(file.path(output_dir, "pdf/pairwise_coactivity_UMAPs.pdf"), wrap_plots(umaps, ncol = 2),
+       width = 16, height = 6 * ceiling(length(umaps)/2), limitsize = FALSE, bg = "white")
+ggsave(file.path(output_dir, "pdf/pairwise_continuous_correlations.pdf"), wrap_plots(scatters, ncol = 2),
+       width = 16, height = 5 * ceiling(length(scatters)/2), limitsize = FALSE, bg = "white")
+
+# 6. FULL CONTINUOUS CORRELATION HEATMAPS ---------------------------------------
+heatmaps <- lapply(names(matrices), function(scope) {
+  m <- matrices[[scope]]
+  d <- expand.grid(A = rownames(m), B = colnames(m), stringsAsFactors = FALSE)
+  d$rho <- as.vector(m)
+  d$A <- factor(d$A, levels = rownames(m)); d$B <- factor(d$B, levels = rev(colnames(m)))
+  ggplot(d, aes(A, B, fill = rho)) + geom_tile(color = "white") +
+    geom_text(aes(label = ifelse(is.na(rho), "NA", sprintf("%.2f", rho))), size = 3) +
+    scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC", midpoint = 0,
+                         limits = c(-1, 1), na.value = "grey85", name = "Spearman rho") +
+    coord_fixed() + theme_minimal(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank()) +
+    labs(title = paste0(scope, " | n = ", length(scopes[[scope]])), x = NULL, y = NULL,
+         caption = "Continuous scores/expression, including zeros. NA = undefined correlation.")
+})
+for (p in heatmaps) print(p)
+for (i in seq_along(heatmaps)) ggsave(file.path(output_dir, "png/correlations", paste0(slug(names(matrices)[i]), ".png")),
+  heatmaps[[i]], width = 10, height = 9, dpi = 400, bg = "white")
+pdf(file.path(output_dir, "pdf/correlations_all_cells_and_by_cluster.pdf"), width = 10, height = 9)
+for (p in heatmaps) print(p)
+dev.off()
+write_table(data.frame(object_source = input_source,
+  cluster_col = cluster_col, reduction = reduction_use, n_cells = length(cells),
+  gene_detection = "RNA raw counts > 0", module_activity = "score >= module-specific configured cutoff",
+  correlation = "Spearman; continuous normalized gene expression and existing module scores"), "analysis_settings.csv")
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "sessionInfo.txt"))
+message("Complete. Results: ", normalizePath(output_dir))
+
+})
+```
+
+```{r coexpression-status}
+if (!isTRUE(params$run_coexpression)) cat("Coexpression disabled; enable after providing existing/new module scores.\n")
+```
+
+## Save results
+
+```{r save}
+srt_obj@misc[[tag]] <- list(params = params, input_source = input_source, features = features,
+                            npcs_computed = npcs, dims_used = dims,
+                            selected_cluster_column = selected_col,
+                            pca = pca_name, umap = umap_name,
+                            graphs = graph_names)
+output_file <- file.path(params$out_dir, paste0(tag, "_analyzed.rds"))
+saveRDS(srt_obj, output_file)
+write.csv(srt_obj[[]], file.path(params$out_dir, paste0(tag, "_metadata.csv")))
+saveRDS(params, file.path(params$out_dir, paste0(tag, "_parameters.rds")))
+cat("Saved analyzed object:", output_file, "\n")
+```
+
+This report recomputes results on each run. Change `run_tag` and `out_dir` to retain
+separate parameter comparisons; rerunning the same output configuration replaces
+its files. Existing reductions with different names remain in the object.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
+
+## Separate GO enrichment
+
+Run `01_GO_enrichment_Cluster36_separate.Rmd` after this report completes.
+Its defaults use this report's saved `c36_rna_v1_analyzed.rds` and selected
+cluster column `c36_rna_v1_res0.2`. If you change `out_dir`, `run_tag`, or
+`selected_resolution`, update the separate GO report's `input_seurat_file`
+and `marker_ident_col` accordingly. GO is not run or sourced here.
+
+## Output summary and final session information
+
+```{r outputs}
+kable(data.frame(file = list.files(params$out_dir, recursive = TRUE)), caption = "Generated files")
+sessionInfo()
+```
