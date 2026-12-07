@@ -44,3 +44,8 @@ logs/setup_*.log
 # Local TODO
 TODO*
 ._*
+
+# Automatically generated analysis files
+.ipynb_checkpoints/
+.virtual_documents/
+Rplots.pdf

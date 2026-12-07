@@ -19,6 +19,7 @@ params:
   cell_annotation_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/data/ref_atlas/S_mediterranea/S_mediterranea_metadata.txt"
   marker_gene_file: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas/data/metadata/S_med_marker_genes.tsv"
   include_sexual: FALSE
+  include_brain: FALSE
   output_intermediate_object_file: "S_mediterranea_seurat.rds"
   output_final_object_file: "S_mediterranea_seurat_annotated.rds"
   save_intermediate_files: TRUE
@@ -182,7 +183,8 @@ dge_list <- read_smed_dge_matrices(
   principal_path = principal_path,
   brain_path = brain_path,
   sexual_path = sexual_path,
-  include_sexual = isTRUE(params$include_sexual)
+  include_sexual = isTRUE(params$include_sexual),
+  include_brain = isTRUE(params$include_brain)
 )
 
 dge_summary <- bind_rows(lapply(names(dge_list), function(nm) {
@@ -232,17 +234,17 @@ seurat_list_scored <- lapply(seurat_list, function(obj) {
   )
 })
 
-cell_cycle_summary <- bind_rows(lapply(names(seurat_list_scored), function(nm) {
-  obj <- seurat_list_scored[[nm]]
-  data.frame(
-    sample = nm,
-    mean_S_Score = round(mean(obj$S.Score, na.rm = TRUE), 4),
-    mean_G2M_Score = round(mean(obj$G2M.Score, na.rm = TRUE), 4),
-    stringsAsFactors = FALSE
-  )
-}))
+#cell_cycle_summary <- bind_rows(lapply(names(seurat_list_scored), function(nm) {
+#  obj <- seurat_list_scored[[nm]]
+#  data.frame(
+#    sample = nm,
+#    mean_S_Score = round(mean(obj$S.Score, na.rm = TRUE), 4),
+#    mean_G2M_Score = round(mean(obj$G2M.Score, na.rm = TRUE), 4),
+#    stringsAsFactors = FALSE
+#  )
+#}))
 
-kable(cell_cycle_summary, caption = "Cell cycle score summary for each sample")
+#kable(cell_cycle_summary, caption = "Cell cycle score summary for each sample")
 ```
 
 ## Merge reference objects

@@ -1,6 +1,0 @@
-- Visualize the DASH vs no DASH to show the improvements
-  - Statistical test to compare the curves
-  - Remove metadata columns
-  - 
-
-- Udated rds object with SAMap annotation (three resolutions, six columns total)

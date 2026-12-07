@@ -1,5 +1,5 @@
 ---
-title: "Export_Tyser_to_H5AD"
+title: "06_Export_M_lignano_to_H5AD"
 author: "Francisco Pereira Lobo"
 date: "`r Sys.Date()`"
 output:
@@ -12,8 +12,10 @@ output:
     fig_caption: true
 params:
   project_root: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas"
-  input_seurat_file: "/data/YamaguchiLab/Francisco/HumanGastruloid/data/reference/Seurat_atlas.rds"
-  output_h5ad_file: "/data/YamaguchiLab/Francisco/HumanGastruloid/data/reference/Seurat_atlas.h5ad"
+  input_seurat_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/New_Analysis_Subclustered_Annotated_metadata_clean.rds"
+  output_h5ad_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/New_Analysis_Subclustered_Annotated_metadata_clean.h5ad"
+  cluster_prefix: "integrated_snn_res."
+  out_dir: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/objs/"
   assay: "RNA"
   seed: 42
 ---
@@ -22,7 +24,7 @@ params:
 
 This report:
 
-- loads the *Tyser* Seurat created by CreateReferenceAtlas.R (executed in my local computer)
+- loads the *M. lignano* Seurat reference object with module scores from step 05
 - writes the seurat object as `.h5ad`
 
 ## RMarkdown Setup
@@ -121,6 +123,7 @@ if (!file.exists(params$input_seurat_file)) {
 
 srt_obj <- readRDS(params$input_seurat_file)
 
+srt_obj <- JoinLayers(srt_obj)
 
 assay_names <- names(srt_obj@assays)
 
@@ -137,10 +140,6 @@ if (!params$assay %in% assay_names) {
 }
 
 DefaultAssay(srt_obj) <- params$assay
-
-srt_obj <- JoinLayers(srt_obj)
-
-cluster_id_col <- params$cluster_id_col
 
 reference_summary <- data.frame(
   metric = c("n_features", "n_cells", "default_assay"),
@@ -162,7 +161,7 @@ zellkonverter::writeH5AD(
 )
 
 output_table <- data.frame(
-  object = c("Gottgens Seurat object", "Gottgens H5AD object"),
+  object = c("S. mediterranea Seurat object", "S. mediterranea H5AD object"),
   file = c(params$input_seurat_file, params$output_h5ad_file),
   exists = file.exists(c(params$output_h5ad_file, params$output_seurat_file)),
   stringsAsFactors = FALSE

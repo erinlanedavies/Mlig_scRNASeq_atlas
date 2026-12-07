@@ -64,12 +64,14 @@ read_smed_dge_matrix <- function(path) {
 }
 
 read_smed_dge_matrices <- function(principal_path,
-                                   brain_path,
+                                   brain_path = NULL,
                                    sexual_path = NULL,
-                                   include_sexual = FALSE) {
+                                   include_sexual = FALSE,
+				   include_brain = FALSE) {
   out <- list(
     Principal = read_smed_dge_matrix(principal_path),
-    Brain = read_smed_dge_matrix(brain_path)
+    Brain = read_smed_dge_matrix(brain_path),
+    Sexual = read_smed_dge_matrix(sexual_path)
   )
 
   if (isTRUE(include_sexual)) {
@@ -78,7 +80,12 @@ read_smed_dge_matrices <- function(principal_path,
     }
     out$Sexual <- read_smed_dge_matrix(sexual_path)
   }
-
+  if (isTRUE(include_brain)) {
+      if (is.null(brain_path)) {
+          stop("brain_path must be provided when include_brain = TRUE.")
+      }
+      out$Brain <- read_smed_dge_matrix(brain_path)
+  }
   out
 }
 
@@ -131,11 +138,11 @@ normalize_and_score_smed_cell_cycle <- function(obj,
 
   Seurat::DefaultAssay(obj) <- assay
   obj <- Seurat::NormalizeData(obj, assay = assay, verbose = FALSE)
-  obj <- Seurat::CellCycleScoring(
-    object = obj,
-    s.features = s_features,
-    g2m.features = g2m_features
-  )
+#  obj <- Seurat::CellCycleScoring(
+#    object = obj,
+#    s.features = s_features,
+#    g2m.features = g2m_features
+#  )
 
   obj
 }

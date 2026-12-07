@@ -12,9 +12,9 @@ output:
     fig_caption: true
 params:
   project_root: "~/Projects/Erin/M_lignano/Mlig_scRNASeq_atlas"
-  nondash_rds: "/data/Mlig_scRNA_Seq/Francisco/results/objs/S1_Adult_Unsorted_filt.rds"
-  dash_rds: "/data/Mlig_scRNA_Seq/Francisco/results/objs/S2_Adult_Unsorted_DASH_filt.rds"
-  sample_id_col: "sample_ID"
+  nondash_rds: "/data/Mlig_scRNA_Seq/2_Adult_Unsorted_DASH_filtered.rds"
+  dash_rds: "/data/Mlig_scRNA_Seq/1_Adult_Unsorted_filtered.rds"
+  sample_id_col: "sample_id"
   nondash_sample_id: "1_Adult_Unsorted"
   dash_sample_id: "2_Adult_Unsorted_DASH"
   sct_method: "glmGamPoi"

@@ -14,18 +14,20 @@ params:
   input_seurat_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/data/ref_atlas/S_mediterranea/S_mediterranea_seurat_annotated.rds"
   output_h5ad_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/data/ref_atlas/S_mediterranea/S_mediterranea_intestine_cells.h5ad"
   output_seurat_file: "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/data/ref_atlas/S_mediterranea/S_mediterranea_intestine_cells.rds"
-  annotation_col: "Cluster.number"
+#  annotation_col: "Cluster.number"
+  annotation_col: "Major.cluster.description"
   clusters_to_keep:
     value:
-      - "6"
-      - "19"
-      - "30"
-      - "43"
+      - "Intestine"
+#      - "6"
+#      - "19"
+#      - "30"
+#      - "43"
   assay: "RNA"
   layer: "counts"
   save_intermediate_files: TRUE
   root_cluster_id: "Smed_intestine_"
-  cluster_id_col: "Subcluster.Number"
+  cluster_id_col: "Subcluster.ID"
   final_label_col: "final_label_SAMap"
   seed: 42
 ---

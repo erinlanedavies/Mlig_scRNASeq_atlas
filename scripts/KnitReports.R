@@ -15,6 +15,19 @@
 #gc()
 
 #rmarkdown::render(
+#  "Rmarkdown/00_1_CreateSeuratFromCounts_S1.Rmd",
+#  output_file = "00_1_CreateSeuratFromCounts_S1.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+rmarkdown::render(
+  "Rmarkdown/00_2_CompareDASH_noDASH.Rmd",
+  output_file = "00_2_CompareDASH_noDASH.html",
+  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+)
+
+
+#rmarkdown::render(
 #  "Rmarkdown/01_ComputeQCMetrics.Rmd",
 #   output_file = "01_ComputeQCMetrics.html",
 #   output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
@@ -50,18 +63,24 @@
 #rm(list=ls())
 #gc()
 
-rmarkdown::render(
-  "Rmarkdown/05_ComputeModuleScores.Rmd",
-  output_file = "05_ComputeModuleScores.html",
-  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
-)
+#rmarkdown::render(
+#  "Rmarkdown/05_ComputeModuleScores.Rmd",
+#  output_file = "05_ComputeModuleScores.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
 
 #rm(list=ls())
 #gc()
 
 #rmarkdown::render(
-#  "Rmarkdown/09_AddSAMapAnnotationMajorCellType.Rmd",
-#  output_file = "09_AddSAMapAnnotationMajorCellType.html",
+#  "Rmarkdown/06_Export_M_lignano_to_H5AD.Rmd",
+#  output_file = "06_Export_M_lignano_to_H5AD.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rmarkdown::render(
+#  "Rmarkdown/09_1_AddSAMapAnnotationMajorCellType.Rmd",
+#  output_file = "09_1_AddSAMapAnnotationMajorCellType.html",
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
 
@@ -111,6 +130,18 @@ rmarkdown::render(
 #)
 
 #rmarkdown::render(
+#  "Rmarkdown/06_2_Export_M_lignano_Digestive_System_to_H5AD.Rmd",
+#  output_file = "06_2_Export_M_lignano_Digestive_System_to_H5AD.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rmarkdown::render(
+#  "Rmarkdown/06_7_Export_M_lignano_Secretory_cells_to_H5AD.Rmd",
+#  output_file = "06_7_Export_M_lignano_Secretory_cells_to_H5AD.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rmarkdown::render(
 #  "Rmarkdown/08_PrepareReferenceAtlas_S_mansoni.Rmd",
 #  output_file = "08_PrepareReferenceAtlas_S_mansoni.html",
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
@@ -122,10 +153,9 @@ rmarkdown::render(
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
 
-
 #rmarkdown::render(
-#  "Rmarkdown/07_1_Export_S_mediterranea_to_H5AD.Rmd",
-#  output_file = "07_1_Export_S_mediterranea_to_H5AD.html",
+#  "Rmarkdown/07_0_PrepareReferenceAtlas_S_mediterranea.Rmd",
+#  output_file = "07_0_PrepareReferenceAtlas_S_mediterranea.html",
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
 
@@ -143,7 +173,13 @@ rmarkdown::render(
 
 #rmarkdown::render(
 #  "Rmarkdown/07_5_Subset_S_mediterranea_Neural_cells_to_H5AD.Rmd",
-#  output_file = "07_5_Subset_S_mediterranea_Neural_cells_to_H5AD.h5ad",
+#  output_file = "07_5_Subset_S_mediterranea_Neural_cells_to_H5AD.html",
+#  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
+#)
+
+#rmarkdown::render(
+#  "Rmarkdown/07_7_Subset_S_mediterranea_Parapharyngeal_cells_to_H5AD.Rmd",
+#  output_file = "07_7_Subset_S_mediterranea_Parapharyngeal_cells_to_H5AD.html",
 #  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
 
@@ -189,7 +225,6 @@ rmarkdown::render(
 #		  output_file = "09_GO_enrichment_gut.html",
 #		  output_dir  = "/data/Mlig_scRNA_Seq/Francisco/Mlig_scRNASeq_atlas/results/rmarkdown_reports"
 #)
-
 
 #rmarkdown::render(
 #  "Rmarkdown/08_PrepareReferenceAtlas_S_mansoni.Rmd",
